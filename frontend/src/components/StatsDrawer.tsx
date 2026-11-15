@@ -73,30 +73,30 @@ export const StatsDrawer: React.FC<StatsDrawerProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Index overview"
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex justify-end"
+      className="drawer-overlay fixed inset-0 z-50 backdrop-blur-sm flex justify-end"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-sm bg-[#0a0a0a] border-l border-white/10 h-full flex flex-col">
-        <div className="px-5 h-14 border-b border-white/10 flex items-center justify-between">
-          <h2 className="text-sm font-medium text-white">Index Overview</h2>
+      <div className="stats-drawer w-full max-w-sm h-full flex flex-col">
+        <div className="px-5 h-16 border-b border-line flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-ink">Index overview</h2>
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={handleRefresh}
               aria-label="Refresh stats"
-              className="p-1.5 rounded-md text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              className="icon-button"
             >
               <RefreshCw
-                className={`w-4 h-4 ${refreshing ? "animate-spin text-white" : ""}`}
+                className={`w-4 h-4 ${refreshing ? "animate-spin text-accent" : ""}`}
               />
             </button>
             <button
               type="button"
               onClick={onClose}
               aria-label="Close panel"
-              className="p-1.5 rounded-md text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              className="icon-button"
             >
               <X className="w-4 h-4" />
             </button>
@@ -108,30 +108,30 @@ export const StatsDrawer: React.FC<StatsDrawerProps> = ({
             {metrics.map((m) => (
               <div
                 key={m.label}
-                className="bg-black border border-white/10 rounded-lg p-4"
+                className="metric-card"
               >
-                <div className="text-xs text-neutral-500">{m.label}</div>
-                <div className="mt-1.5 font-mono-tech text-xl font-medium text-white">
+                <div className="text-xs text-muted">{m.label}</div>
+                <div className="mt-1.5 text-xl font-semibold text-ink tabular-nums">
                   {m.value}
                 </div>
               </div>
             ))}
           </div>
 
-          <div className="bg-black border border-white/10 rounded-lg p-4 flex items-center justify-between text-xs">
-            <span className="text-neutral-400">Gateway status</span>
-            <span className="font-mono-tech text-neutral-200">
+          <div className="metric-card flex items-center justify-between text-xs">
+            <span className="text-muted">Gateway status</span>
+            <span className="text-ink">
               {stats?.connected === false ? "Disconnected" : "Connected"}
             </span>
           </div>
 
           <form
             onSubmit={handleSaveEndpoint}
-            className="bg-black border border-white/10 rounded-lg p-4 space-y-2.5"
+            className="metric-card space-y-2.5"
           >
             <label
               htmlFor="neutron-api-endpoint"
-              className="block text-xs text-neutral-400"
+              className="block text-xs text-muted"
             >
               Backend Gateway URL
             </label>
@@ -141,15 +141,15 @@ export const StatsDrawer: React.FC<StatsDrawerProps> = ({
               value={endpointInput}
               onChange={(e) => setEndpointInput(e.target.value)}
               placeholder="https://neutron-gateway.onrender.com"
-              className="w-full px-2.5 py-1.5 rounded-md bg-[#0a0a0a] border border-white/15 focus:border-white/40 focus:outline-none text-xs font-mono-tech text-white placeholder:text-neutral-600"
+              className="control-input"
             />
             <div className="flex items-center justify-between gap-2 pt-1">
-              <span className="text-[11px] text-neutral-500">
+              <span className="text-[11px] text-muted">
                 {savedNotice ? "Saved" : "Leave blank for same origin"}
               </span>
               <button
                 type="submit"
-                className="px-2.5 py-1 rounded-md bg-white text-black text-xs font-medium hover:bg-neutral-200 transition-colors cursor-pointer"
+                className="button-primary px-3 py-1.5"
               >
                 Apply
               </button>

@@ -126,12 +126,12 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     <div ref={containerRef} className="relative w-full">
       <form
         onSubmit={handleSubmit}
-        className={`flex items-center gap-2.5 bg-[#0a0a0a] border transition-colors ${
-          focused ? "border-white/40" : "border-white/15 hover:border-white/25"
-        } ${compact ? "rounded-lg px-3 py-1.5" : "rounded-xl px-4 py-2.5"}`}
+        className={`search-field flex items-center gap-3 border transition-colors ${
+          focused ? "search-field-focused" : ""
+        } ${compact ? "search-field-compact" : ""}`}
       >
         <Search
-          className={`shrink-0 text-neutral-500 ${compact ? "w-4 h-4" : "w-4.5 h-4.5"}`}
+          className={`shrink-0 text-[#75817b] ${compact ? "w-4 h-4" : "w-4.5 h-4.5"}`}
         />
         <input
           ref={resolvedRef}
@@ -144,7 +144,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           aria-label="Search query"
           autoComplete="off"
           spellCheck="false"
-          className={`flex-1 min-w-0 bg-transparent text-white placeholder:text-neutral-500 focus:outline-none ${
+          className={`flex-1 min-w-0 bg-transparent text-[#1d2a25] placeholder:text-[#8b948e] focus:outline-none ${
             compact ? "text-sm" : "text-[15px]"
           }`}
         />
@@ -157,14 +157,14 @@ export const SearchBar: React.FC<SearchBarProps> = ({
               resolvedRef.current?.focus();
             }}
             aria-label="Clear query"
-            className="p-1 text-neutral-500 hover:text-white transition-colors cursor-pointer"
+            className="p-1 text-[#7b857e] hover:text-[#1d2a25] transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         )}
 
         {!compact && query.length === 0 && (
-          <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[11px] font-mono-tech text-neutral-500 border border-white/10 rounded">
+          <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[11px] text-[#7f8982] border border-[#dfe2da] rounded">
             /
           </kbd>
         )}
@@ -173,7 +173,7 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           type="submit"
           disabled={loading || !query.trim()}
           aria-label="Submit search"
-          className={`inline-flex items-center justify-center shrink-0 bg-white text-black font-medium hover:bg-neutral-200 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer ${
+          className={`search-submit inline-flex items-center justify-center shrink-0 font-medium disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer ${
             compact
               ? "rounded-md px-2.5 py-1 text-xs"
               : "rounded-lg px-3.5 py-1.5 text-xs"
@@ -190,15 +190,15 @@ export const SearchBar: React.FC<SearchBarProps> = ({
       </form>
 
       {dropdownItems.length > 0 && (
-        <div className="absolute left-0 right-0 mt-1.5 bg-[#0a0a0a] border border-white/15 rounded-xl overflow-hidden shadow-2xl z-40">
+        <div className="absolute left-0 right-0 mt-2 bg-white border border-[#dfe2da] rounded-xl overflow-hidden shadow-xl z-40">
           {showRecent && (
-            <div className="flex items-center justify-between px-3.5 py-2 border-b border-white/10 text-[11px] text-neutral-500">
+            <div className="flex items-center justify-between px-3.5 py-2 border-b border-[#e7e8e1] text-[11px] text-[#707b74]">
               <span>Recent</span>
               {onClearRecent && (
                 <button
                   type="button"
                   onClick={onClearRecent}
-                  className="hover:text-white transition-colors cursor-pointer"
+                  className="hover:text-[#1d2a25] transition-colors cursor-pointer"
                 >
                   Clear
                 </button>
@@ -218,8 +218,8 @@ export const SearchBar: React.FC<SearchBarProps> = ({
                   }}
                   className={`w-full flex items-center gap-2.5 px-3.5 py-2 text-left text-sm transition-colors cursor-pointer ${
                     idx === activeIndex
-                      ? "bg-white/10 text-white"
-                      : "text-neutral-300 hover:bg-white/[0.06] hover:text-white"
+                      ? "bg-[#edf2ec] text-[#1d2a25]"
+                      : "text-[#59645d] hover:bg-[#f5f6f1] hover:text-[#1d2a25]"
                   }`}
                 >
                   {showRecent ? (

@@ -1,165 +1,81 @@
 import React, { useState } from "react";
-import { Menu, X } from "lucide-react";
+import { Bookmark, ChevronDown, Database, Menu, X } from "lucide-react";
 import { apiUrl } from "../utils/api";
 
 interface HeaderProps {
   onGoHome: () => void;
+  onOpenSaved: () => void;
   onOpenStats: () => void;
   onOpenArchitecture: () => void;
   onOpenPlayground: () => void;
-  currentView?: "search" | "architecture" | "playground";
+  currentView?: "search" | "architecture" | "playground" | "saved";
   pagesIndexed?: number;
+  savedCount?: number;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   onGoHome,
+  onOpenSaved,
   onOpenStats,
   onOpenArchitecture,
   onOpenPlayground,
   currentView = "search",
   pagesIndexed,
+  savedCount = 0,
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [developersOpen, setDevelopersOpen] = useState(false);
+
+  const closeMobile = () => setMobileOpen(false);
 
   return (
-    <header className="sticky top-0 z-30 border-b border-white/10 bg-black/95 backdrop-blur-sm">
-      <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
-        <button
-          type="button"
-          onClick={() => {
-            setMobileOpen(false);
-            onGoHome();
-          }}
-          className="inline-flex items-center gap-2.5 text-white hover:opacity-80 transition-opacity cursor-pointer"
-        >
-          <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            aria-hidden="true"
-            className="text-white"
-          >
-            <circle
-              cx="12"
-              cy="12"
-              r="9"
-              stroke="currentColor"
-              strokeWidth="1.75"
-            />
-            <circle cx="12" cy="12" r="2.75" fill="currentColor" />
-          </svg>
-          <span className="text-[15px] font-semibold tracking-tight">
-            Neutron
-          </span>
+    <header className="site-header">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 h-[68px] flex items-center justify-between gap-6">
+        <button type="button" onClick={onGoHome} className="brand-mark" aria-label="Neutron home">
+          <span className="brand-symbol" aria-hidden="true">N</span>
+          <span>Neutron</span>
         </button>
 
-        <nav className="hidden sm:flex items-center gap-6 text-xs text-neutral-400">
-          <button
-            type="button"
-            onClick={onOpenPlayground}
-            className={`hover:text-white transition-colors cursor-pointer ${
-              currentView === "playground" ? "text-white font-medium" : ""
-            }`}
-          >
-            Playground
+        <nav className="hidden sm:flex items-center gap-1.5 text-sm">
+          <button type="button" onClick={onGoHome} className={`nav-link ${currentView === "search" ? "nav-link-current" : ""}`}>Search</button>
+          <button type="button" onClick={onOpenSaved} className={`nav-link inline-flex items-center gap-2 ${currentView === "saved" ? "nav-link-current" : ""}`}>
+            <Bookmark className="w-3.5 h-3.5" /> Saved
+            {savedCount > 0 && <span className="nav-count">{savedCount}</span>}
           </button>
-          <button
-            type="button"
-            onClick={onOpenArchitecture}
-            className={`hover:text-white transition-colors cursor-pointer ${
-              currentView === "architecture" ? "text-white font-medium" : ""
-            }`}
-          >
-            Architecture
+          <button type="button" onClick={onOpenStats} className="nav-link inline-flex items-center gap-2">
+            <Database className="w-3.5 h-3.5" /> Index
+            {typeof pagesIndexed === "number" && pagesIndexed > 0 && <span className="nav-count">{pagesIndexed.toLocaleString()}</span>}
           </button>
-          <button
-            type="button"
-            onClick={onOpenStats}
-            className="hover:text-white transition-colors cursor-pointer inline-flex items-center gap-1.5"
-          >
-            <span>Index</span>
-            {typeof pagesIndexed === "number" && pagesIndexed > 0 && (
-              <span className="font-mono-tech text-[11px] text-neutral-500">
-                {pagesIndexed.toLocaleString()}
-              </span>
+          <div className="relative">
+            <button type="button" onClick={() => setDevelopersOpen((open) => !open)} className={`nav-link inline-flex items-center gap-1.5 ${currentView === "playground" || currentView === "architecture" ? "nav-link-current" : ""}`} aria-expanded={developersOpen}>
+              Developers <ChevronDown className={`w-3.5 h-3.5 transition-transform ${developersOpen ? "rotate-180" : ""}`} />
+            </button>
+            {developersOpen && (
+              <div className="developer-menu">
+                <button type="button" onClick={() => { onOpenPlayground(); setDevelopersOpen(false); }} className="developer-menu-item">API Playground</button>
+                <a href={apiUrl("/docs")} target="_blank" rel="noreferrer" onClick={() => setDevelopersOpen(false)} className="developer-menu-item">API reference</a>
+                <button type="button" onClick={() => { onOpenArchitecture(); setDevelopersOpen(false); }} className="developer-menu-item">Architecture</button>
+              </div>
             )}
-          </button>
-          <a href={apiUrl("/privacy")} className="hover:text-white transition-colors">
-            Privacy
-          </a>
-          <a
-            href={apiUrl("/docs")}
-            target="_blank"
-            rel="noreferrer"
-            className="hover:text-white transition-colors"
-          >
-            API
-          </a>
+          </div>
+          <a href={apiUrl("/privacy")} className="nav-link">Privacy</a>
         </nav>
 
-        <button
-          type="button"
-          onClick={() => setMobileOpen((prev) => !prev)}
-          aria-label="Toggle navigation"
-          className="sm:hidden p-1.5 text-neutral-400 hover:text-white transition-colors cursor-pointer"
-        >
+        <button type="button" onClick={() => setMobileOpen((open) => !open)} aria-label="Toggle navigation" className="mobile-menu-button sm:hidden">
           {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
         </button>
       </div>
 
       {mobileOpen && (
-        <div className="sm:hidden border-t border-white/10 bg-black px-4 py-3 flex flex-col gap-3 text-sm text-neutral-300">
-          <button
-            type="button"
-            onClick={() => {
-              setMobileOpen(false);
-              onOpenPlayground();
-            }}
-            className="text-left hover:text-white py-1 cursor-pointer"
-          >
-            Playground
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMobileOpen(false);
-              onOpenArchitecture();
-            }}
-            className="text-left hover:text-white py-1 cursor-pointer"
-          >
-            Architecture
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMobileOpen(false);
-              onOpenStats();
-            }}
-            className="text-left hover:text-white py-1 cursor-pointer"
-          >
-            Index status
-            {typeof pagesIndexed === "number" && pagesIndexed > 0
-              ? ` (${pagesIndexed.toLocaleString()})`
-              : ""}
-          </button>
-          <a
-            href={apiUrl("/privacy")}
-            onClick={() => setMobileOpen(false)}
-            className="hover:text-white py-1"
-          >
-            Privacy
-          </a>
-          <a
-            href={apiUrl("/docs")}
-            target="_blank"
-            rel="noreferrer"
-            onClick={() => setMobileOpen(false)}
-            className="hover:text-white py-1"
-          >
-            API Reference
-          </a>
-        </div>
+        <nav className="mobile-navigation sm:hidden">
+          <button type="button" onClick={() => { onGoHome(); closeMobile(); }}>Search</button>
+          <button type="button" onClick={() => { onOpenSaved(); closeMobile(); }}>Saved pages{savedCount ? ` (${savedCount})` : ""}</button>
+          <button type="button" onClick={() => { onOpenStats(); closeMobile(); }}>Index overview</button>
+          <button type="button" onClick={() => { onOpenPlayground(); closeMobile(); }}>API Playground</button>
+          <button type="button" onClick={() => { onOpenArchitecture(); closeMobile(); }}>Architecture</button>
+          <a href={apiUrl("/docs")} target="_blank" rel="noreferrer" onClick={closeMobile}>API reference</a>
+          <a href={apiUrl("/privacy")} onClick={closeMobile}>Privacy</a>
+        </nav>
       )}
     </header>
   );

@@ -21,7 +21,7 @@ export const PlaygroundView: React.FC<PlaygroundViewProps> = ({ onBack }) => {
   const [query, setQuery] = useState(
     "here is a research paper on LLM agent reasoning",
   );
-  const [searchType, setSearchType] = useState<"auto" | "keyword" | "neural">(
+  const [searchType, setSearchType] = useState<"auto" | "keyword">(
     "auto",
   );
   const [category, setCategory] = useState<string>("all");
@@ -324,10 +324,12 @@ console.log(data);`;
                   onChange={(e: any) => setSearchType(e.target.value)}
                   className="w-full bg-neutral-900 border border-white/10 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-white/30"
                 >
-                  <option value="auto">auto (Heuristic Router)</option>
-                  <option value="neural">neural (Semantic/Hybrid)</option>
-                  <option value="keyword">keyword (Lexical FTS5)</option>
+                  <option value="auto">auto (Automatic)</option>
+                  <option value="keyword">keyword (FTS5 index)</option>
                 </select>
+                <p className="mt-1.5 text-[11px] leading-5 text-neutral-500">
+                  Both modes currently use the FTS5 keyword index. Semantic vector search is not enabled.
+                </p>
               </div>
 
               <div>
@@ -539,7 +541,7 @@ console.log(data);`;
                 </span>
                 {resolvedType && (
                   <span className="text-[11px] font-mono-tech px-2 py-0.5 rounded bg-white/10 text-neutral-200">
-                    type: {resolvedType}
+                    index: FTS5 keyword
                   </span>
                 )}
               </div>
@@ -617,7 +619,7 @@ console.log(data);`;
                       <div className="flex items-center justify-between text-xs font-mono-tech">
                         <span className="flex items-center gap-1.5 text-neutral-300">
                           <Activity className="w-3.5 h-3.5 text-neutral-400" />
-                          Evaluation Metrics
+                          Text Match Indicators
                         </span>
                         <span
                           className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium border ${
@@ -630,29 +632,14 @@ console.log(data);`;
                         >
                           <ShieldCheck className="w-3 h-3" />
                           <span>
-                            Grade: {responseJson.evaluation.relevance_grade || "Moderate"} (
-                            {responseJson.evaluation.confidence_percent ??
-                              Math.round(
-                                (responseJson.evaluation.confidence_score || 0) * 100,
-                              )}
-                            %)
+                            Grade: {responseJson.evaluation.relevance_grade || "Moderate"}
                           </span>
                         </span>
                       </div>
 
-                      <div className="grid grid-cols-3 gap-2 pt-1 font-mono-tech text-[11px]">
+                      <div className="grid grid-cols-2 gap-2 pt-1 font-mono-tech text-[11px]">
                         <div className="p-2 rounded bg-black/40 border border-white/5">
-                          <div className="text-neutral-500 text-[10px]">Confidence</div>
-                          <div className="text-white font-medium">
-                            {responseJson.evaluation.confidence_percent ??
-                              Math.round(
-                                (responseJson.evaluation.confidence_score || 0) * 100,
-                              )}
-                            %
-                          </div>
-                        </div>
-                        <div className="p-2 rounded bg-black/40 border border-white/5">
-                          <div className="text-neutral-500 text-[10px]">Query Coverage</div>
+                          <div className="text-neutral-500 text-[10px]">Query term match · heuristic</div>
                           <div className="text-white font-medium">
                             {Math.round(
                               (responseJson.evaluation.query_coverage || 0) * 100,
@@ -661,7 +648,7 @@ console.log(data);`;
                           </div>
                         </div>
                         <div className="p-2 rounded bg-black/40 border border-white/5">
-                          <div className="text-neutral-500 text-[10px]">Grounding</div>
+                          <div className="text-neutral-500 text-[10px]">Source text overlap · heuristic</div>
                           <div className="text-white font-medium">
                             {Math.round(
                               (responseJson.evaluation.grounding_faithfulness || 0) * 100,

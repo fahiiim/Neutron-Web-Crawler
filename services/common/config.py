@@ -66,6 +66,8 @@ class GatewayServiceSettings(ServiceBaseSettings):
     RATE_LIMIT_SEARCH: str = "30/minute"
     RATE_LIMIT_STREAM: str = "15/minute"
     RATE_LIMIT_RESEARCH: str = "20/minute"
+    RATE_LIMIT_CONTENTS: str = "10/minute"
+    RATE_LIMIT_SIMILAR: str = "20/minute"
 
     @model_validator(mode="after")
     def _resolve_render_service_urls(self) -> "GatewayServiceSettings":

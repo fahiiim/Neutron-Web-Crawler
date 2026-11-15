@@ -27,6 +27,7 @@ from spaces.crawler.logging_utils import get_logger
 from spaces.crawler.middleware import configure_middleware
 from spaces.crawler.robots import robots_manager
 from spaces.crawler.synthesis import extract_query_focused_snippet
+from spaces.crawler.url_safety import normalize_public_http_url
 
 settings = CrawlerServiceSettings()
 logger = get_logger("neutron.service.crawler")
@@ -56,6 +57,14 @@ async def _crawl_one_outcome(
     check_robots: bool,
 ) -> neutron_pb.CrawlOutcome:
     """Execute robots check + live fetch for one URL and normalize into CrawlOutcome."""
+    try:
+        target_url = await normalize_public_http_url(target_url)
+    except ValueError as exc:
+        return neutron_pb.CrawlOutcome(
+            ok=False,
+            error=str(exc)[:120],
+            domain=extract_domain_host(target_url),
+        )
     domain = extract_domain_host(target_url)
     t0 = time.perf_counter()
 

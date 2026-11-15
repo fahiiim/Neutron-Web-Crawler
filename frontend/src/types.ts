@@ -19,6 +19,12 @@ export interface SearchResult {
   subpages?: SubpageResult[];
 }
 
+export interface SavedPage extends SearchResult {
+  savedAt: string;
+  collection: string;
+  note: string;
+}
+
 export interface AnswerCitation {
   index: number;
   title: string;

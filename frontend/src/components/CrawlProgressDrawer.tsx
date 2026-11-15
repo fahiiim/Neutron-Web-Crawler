@@ -25,12 +25,12 @@ export const CrawlProgressDrawer: React.FC<CrawlProgressDrawerProps> = ({
 
   return (
     <div className="mb-4">
-      <div className="flex items-center justify-between gap-3 text-xs text-neutral-400 py-1">
+      <div className="flex items-center justify-between gap-3 text-xs text-muted py-1">
         <div className="flex items-center gap-2 min-w-0">
-          {active && <Loader2 className="w-3.5 h-3.5 animate-spin text-white shrink-0" />}
+          {active && <Loader2 className="w-3.5 h-3.5 animate-spin text-accent shrink-0" />}
           <span className="truncate">
             {active
-              ? statusText || "Checking live web pages..."
+              ? statusText || "Checking live sources…"
               : `Checked ${completedCount} live ${completedCount === 1 ? "source" : "sources"}`}
           </span>
         </div>
@@ -39,7 +39,7 @@ export const CrawlProgressDrawer: React.FC<CrawlProgressDrawerProps> = ({
           <button
             type="button"
             onClick={() => setExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1 text-neutral-500 hover:text-white transition-colors shrink-0 cursor-pointer"
+            className="inline-flex items-center gap-1 text-muted hover:text-ink transition-colors shrink-0 cursor-pointer"
           >
             <span>{expanded ? "Hide" : "Details"}</span>
             {expanded ? (
@@ -63,21 +63,21 @@ export const CrawlProgressDrawer: React.FC<CrawlProgressDrawerProps> = ({
                   <Loader2 className="w-3 h-3 animate-spin text-neutral-400 shrink-0" />
                 )}
                 {item.status === "success" && (
-                  <Check className="w-3 h-3 text-white shrink-0" />
+                  <Check className="w-3 h-3 text-accent shrink-0" />
                 )}
                 {(item.status === "blocked" || item.status === "error") && (
-                  <Minus className="w-3 h-3 text-neutral-600 shrink-0" />
+                  <Minus className="w-3 h-3 text-[#9aa29b] shrink-0" />
                 )}
-                <span className="font-mono-tech text-[11px] text-neutral-300 truncate">
+                <span className="text-[11px] text-ink truncate">
                   {item.domain}
                 </span>
                 {item.title && (
-                  <span className="text-neutral-500 truncate hidden sm:inline">
+                  <span className="text-muted truncate hidden sm:inline">
                     {item.title}
                   </span>
                 )}
               </div>
-              <span className="font-mono-tech text-[11px] text-neutral-500 shrink-0">
+              <span className="text-[11px] text-muted shrink-0">
                 {item.status === "pending"
                   ? "fetching"
                   : item.durationMs

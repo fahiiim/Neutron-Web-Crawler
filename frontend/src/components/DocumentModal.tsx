@@ -9,6 +9,7 @@ export interface ReaderTarget {
   url: string;
   urlHash?: string | number;
   title?: string;
+  markdown?: string;
 }
 
 interface DocumentData {
@@ -58,6 +59,19 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
     if (!target) {
       setDoc(null);
       setError(null);
+      return;
+    }
+
+    if (target.markdown) {
+      setDoc({
+        url: target.url,
+        title: target.title,
+        full_markdown: target.markdown,
+        source: "live_import",
+      });
+      setLoading(false);
+      setError(null);
+      setProgress(0);
       return;
     }
 
@@ -145,25 +159,25 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Reader view"
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-6"
+      className="fixed inset-0 z-50 bg-[#18221d]/35 backdrop-blur-sm flex items-center justify-center p-2 sm:p-6"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full max-w-3xl max-h-[90vh] bg-[#0a0a0a] border border-white/15 rounded-xl flex flex-col overflow-hidden shadow-2xl">
-        <div className="h-[2px] w-full bg-white/10">
+      <div className="reader-window w-full max-w-4xl max-h-[92vh] border rounded-xl flex flex-col overflow-hidden shadow-2xl">
+        <div className="h-[2px] w-full bg-[#e8ebe4]">
           <div
-            className="h-full bg-white transition-all duration-150"
+            className="h-full bg-[#285845] transition-all duration-150"
             style={{ width: `${progress}%` }}
           />
         </div>
 
-        <div className="px-5 py-3.5 border-b border-white/10 flex items-center justify-between gap-4">
+        <div className="px-5 sm:px-7 py-4 border-b border-line flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h2 className="text-sm font-medium text-white truncate">
+            <h2 className="text-sm font-semibold text-ink truncate">
               {doc?.title || target.title || resolvedUrl}
             </h2>
-            <p className="text-[11px] font-mono-tech text-neutral-500 truncate mt-0.5">
+            <p className="text-xs text-muted truncate mt-1">
               {hostLabel}
             </p>
           </div>
@@ -173,7 +187,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
               type="button"
               onClick={handleCopyMarkdown}
               disabled={!markdownContent}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-white/10 hover:border-white/30 text-xs text-neutral-300 hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
+              className="button-secondary px-2.5 py-1.5 disabled:opacity-40"
             >
               {copied ? (
                 <>
@@ -192,7 +206,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
               href={safeHref}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-white/10 hover:border-white/30 text-xs text-neutral-300 hover:text-white transition-colors"
+              className="button-secondary px-2.5 py-1.5"
             >
               <span className="hidden sm:inline">Source</span>
               <ExternalLink className="w-3.5 h-3.5" />
@@ -202,7 +216,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Close reader"
-              className="p-1.5 rounded-md text-neutral-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+              className="icon-button"
             >
               <X className="w-4 h-4" />
             </button>
@@ -212,21 +226,21 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="flex-1 overflow-y-auto px-5 sm:px-8 py-6"
+          className="flex-1 overflow-y-auto px-5 sm:px-10 py-7 sm:py-9"
         >
           {loading ? (
-            <div className="flex items-center gap-2.5 text-sm text-neutral-400 py-12 justify-center">
+            <div className="flex items-center gap-2.5 text-sm text-muted py-12 justify-center">
               <Loader2 className="w-4 h-4 animate-spin" />
               <span>Loading document...</span>
             </div>
           ) : error ? (
-            <div className="py-10 text-center text-sm text-neutral-400">
+            <div className="py-10 text-center text-sm text-muted">
               <p>{error}</p>
               <a
                 href={safeHref}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1.5 mt-3 text-white underline underline-offset-4"
+                className="inline-flex items-center gap-1.5 mt-3 text-accent underline underline-offset-4"
               >
                 Open source page
                 <ExternalLink className="w-3.5 h-3.5" />

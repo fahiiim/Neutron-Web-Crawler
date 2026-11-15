@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { ArrowUpRight, Filter, Link2, RefreshCw } from "lucide-react";
 import { Header } from "./components/Header";
 import { SearchBar } from "./components/SearchBar";
 import { AnswerCard } from "./components/AnswerCard";
@@ -12,12 +12,14 @@ import { StatsDrawer } from "./components/StatsDrawer";
 import { DocumentModal, type ReaderTarget } from "./components/DocumentModal";
 import { ArchitectureView } from "./components/ArchitectureView";
 import { PlaygroundView } from "./components/PlaygroundView";
+import { SavedLibraryView } from "./components/SavedLibraryView";
 import type {
   EngineStats,
   EvaluationMetrics,
   GroundedAnswer,
   SearchMode,
   SearchResult,
+  SavedPage,
 } from "./types";
 import { apiUrl, setApiBaseUrl } from "./utils/api";
 import { safeHttpUrl } from "./utils/format";
@@ -40,6 +42,23 @@ const EXAMPLE_QUERIES = [
 const RECENT_KEY = "neutron_recent_queries_v1";
 const SESSION_CACHE_PREFIX = "neutron_scache_v1:";
 const SESSION_CACHE_TTL_MS = 5 * 60 * 1000;
+const SAVED_PAGES_KEY = "neutron_saved_pages_v1";
+
+interface SearchFilters {
+  includeDomains: string;
+  excludeDomains: string;
+  after: string;
+  before: string;
+  category: string;
+}
+
+const EMPTY_FILTERS: SearchFilters = {
+  includeDomains: "",
+  excludeDomains: "",
+  after: "",
+  before: "",
+  category: "",
+};
 
 interface CachedSearchEntry {
   ts: number;
@@ -48,9 +67,13 @@ interface CachedSearchEntry {
   evaluation?: EvaluationMetrics | null;
 }
 
-function loadCachedSearch(q: string, m: SearchMode): CachedSearchEntry | null {
+function filterCacheKey(filters: SearchFilters): string {
+  return encodeURIComponent(JSON.stringify(filters));
+}
+
+function loadCachedSearch(q: string, m: SearchMode, filters: SearchFilters): CachedSearchEntry | null {
   try {
-    const raw = sessionStorage.getItem(`${SESSION_CACHE_PREFIX}${m}:${q.toLowerCase()}`);
+    const raw = sessionStorage.getItem(`${SESSION_CACHE_PREFIX}${m}:${q.toLowerCase()}:${filterCacheKey(filters)}`);
     if (!raw) return null;
     const parsed: CachedSearchEntry = JSON.parse(raw);
     if (!parsed || Date.now() - parsed.ts > SESSION_CACHE_TTL_MS) return null;
@@ -66,17 +89,124 @@ function saveCachedSearch(
   results: SearchResult[],
   answer: GroundedAnswer | null,
   evaluation?: EvaluationMetrics | null,
+  filters: SearchFilters = EMPTY_FILTERS,
 ): void {
   if (!results.length) return;
   try {
     const entry: CachedSearchEntry = { ts: Date.now(), results, answer, evaluation };
     sessionStorage.setItem(
-      `${SESSION_CACHE_PREFIX}${m}:${q.toLowerCase()}`,
+      `${SESSION_CACHE_PREFIX}${m}:${q.toLowerCase()}:${filterCacheKey(filters)}`,
       JSON.stringify(entry),
     );
   } catch {
     // Ignore storage quota errors
   }
+}
+
+function loadSavedPages(): SavedPage[] {
+  try {
+    const raw = localStorage.getItem(SAVED_PAGES_KEY);
+    const pages = raw ? JSON.parse(raw) : [];
+    return Array.isArray(pages)
+      ? pages.filter((page): page is SavedPage => {
+          if (!page || typeof page.url !== "string") return false;
+          try {
+            const url = new URL(page.url);
+            return url.protocol === "http:" || url.protocol === "https:";
+          } catch {
+            return false;
+          }
+        })
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function filtersFromParams(params: URLSearchParams): SearchFilters {
+  return {
+    includeDomains: params.get("include_domains") || params.get("includeDomains") || "",
+    excludeDomains: params.get("exclude_domains") || params.get("excludeDomains") || "",
+    after: params.get("after") || (params.get("start_published_date") || "").slice(0, 10),
+    before: params.get("before") || (params.get("end_published_date") || "").slice(0, 10),
+    category: params.get("category") || "",
+  };
+}
+
+function appendFilterParams(params: URLSearchParams, filters: SearchFilters): void {
+  if (filters.includeDomains.trim()) params.set("include_domains", filters.includeDomains.trim());
+  if (filters.excludeDomains.trim()) params.set("exclude_domains", filters.excludeDomains.trim());
+  if (filters.after) params.set("start_published_date", `${filters.after}T00:00:00`);
+  if (filters.before) params.set("end_published_date", `${filters.before}T23:59:59`);
+  if (filters.category) params.set("category", filters.category);
+}
+
+interface SearchFilterControlsProps {
+  value: SearchFilters;
+  open: boolean;
+  activeCount: number;
+  onToggle: () => void;
+  onChange: (value: SearchFilters) => void;
+  onApply: () => void;
+  onClear: () => void;
+}
+
+function SearchFilterControls({
+  value,
+  open,
+  activeCount,
+  onToggle,
+  onChange,
+  onApply,
+  onClear,
+}: SearchFilterControlsProps) {
+  const update = (key: keyof SearchFilters, next: string) => onChange({ ...value, [key]: next });
+
+  return (
+    <div className="w-full">
+      <button type="button" className={`filter-trigger ${activeCount ? "filter-trigger-active" : ""}`} onClick={onToggle}>
+        <Filter className="w-3.5 h-3.5" />
+        <span>Filters</span>
+        {activeCount > 0 && <span className="filter-count">{activeCount}</span>}
+      </button>
+      {open && (
+        <div className="filter-panel">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="filter-label">
+              Include domains
+              <input className="control-input" value={value.includeDomains} onChange={(event) => update("includeDomains", event.target.value)} placeholder="e.g. arxiv.org, nature.com" />
+            </label>
+            <label className="filter-label">
+              Exclude domains
+              <input className="control-input" value={value.excludeDomains} onChange={(event) => update("excludeDomains", event.target.value)} placeholder="e.g. medium.com" />
+            </label>
+            <label className="filter-label">
+              Fetched after
+              <input className="control-input" type="date" value={value.after} onChange={(event) => update("after", event.target.value)} />
+            </label>
+            <label className="filter-label">
+              Fetched before
+              <input className="control-input" type="date" value={value.before} onChange={(event) => update("before", event.target.value)} />
+            </label>
+            <label className="filter-label sm:col-span-2">
+              Source type
+              <select className="control-input" value={value.category} onChange={(event) => update("category", event.target.value)}>
+                <option value="">Any source</option>
+                <option value="research paper">Research papers</option>
+                <option value="github">GitHub</option>
+                <option value="news">News</option>
+                <option value="blog">Blogs</option>
+              </select>
+            </label>
+          </div>
+          <div className="mt-4 flex items-center justify-between gap-3">
+            <button type="button" onClick={onClear} className="text-xs text-muted hover:text-ink">Clear filters</button>
+            <button type="button" onClick={onApply} className="button-primary px-4 py-2">Apply filters</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function loadRecent(): string[] {
@@ -92,9 +222,16 @@ function loadRecent(): string[] {
 }
 
 export function App() {
-  const [view, setView] = useState<"search" | "architecture" | "playground">("search");
+  const [view, setView] = useState<"search" | "architecture" | "playground" | "saved">("search");
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<SearchMode>("all");
+  const [filters, setFilters] = useState<SearchFilters>(EMPTY_FILTERS);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [savedPages, setSavedPages] = useState<SavedPage[]>(loadSavedPages);
+  const [urlImportOpen, setUrlImportOpen] = useState(false);
+  const [urlToRead, setUrlToRead] = useState("");
+  const [urlImportBusy, setUrlImportBusy] = useState(false);
+  const [urlImportError, setUrlImportError] = useState<string | null>(null);
   const [searched, setSearched] = useState(false);
   const [activeQuery, setActiveQuery] = useState("");
 
@@ -120,6 +257,15 @@ export function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
 
+  useEffect(() => {
+    try {
+      if (savedPages.length) localStorage.setItem(SAVED_PAGES_KEY, JSON.stringify(savedPages.slice(0, 500)));
+      else localStorage.removeItem(SAVED_PAGES_KEY);
+    } catch {
+      // Keep the app usable when browser storage is unavailable or full.
+    }
+  }, [savedPages]);
+
   const saveRecent = useCallback((q: string) => {
     setRecentQueries((prev) => {
       const next = [q, ...prev.filter((item) => item !== q)].slice(0, 8);
@@ -140,6 +286,72 @@ export function App() {
       // Ignore storage errors
     }
   }, []);
+
+  const toggleSavedPage = useCallback((result: SearchResult) => {
+    setSavedPages((prev) => {
+      if (prev.some((page) => page.url === result.url)) {
+        return prev.filter((page) => page.url !== result.url);
+      }
+      return [
+        {
+          ...result,
+          savedAt: new Date().toISOString(),
+          collection: "Inbox",
+          note: "",
+        },
+        ...prev,
+      ].slice(0, 500);
+    });
+  }, []);
+
+  const updateSavedPage = useCallback(
+    (url: string, patch: Partial<Pick<SavedPage, "note" | "collection">>) => {
+      setSavedPages((prev) => prev.map((page) => page.url === url ? { ...page, ...patch } : page));
+    },
+    [],
+  );
+
+  const removeSavedPage = useCallback((url: string) => {
+    setSavedPages((prev) => prev.filter((page) => page.url !== url));
+  }, []);
+
+  const readUrl = useCallback(async () => {
+    const targetUrl = urlToRead.trim();
+    if (!targetUrl) return;
+    setUrlImportBusy(true);
+    setUrlImportError(null);
+    try {
+      const response = await fetch(apiUrl("/contents"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          urls: [targetUrl],
+          text: true,
+          livecrawl: "always",
+          maxCharacters: 12000,
+        }),
+      });
+      const payload = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(payload?.detail || "Unable to read that page.");
+      const page = payload?.results?.[0];
+      if (!page?.text) {
+        const notice = payload?.crawlNotices?.[0]?.detail;
+        throw new Error(notice || "No readable page text was returned.");
+      }
+      setReaderTarget({
+        url: page.url || targetUrl,
+        urlHash: page.id,
+        title: page.title || targetUrl,
+        markdown: page.text,
+      });
+      setUrlImportOpen(false);
+      setUrlToRead("");
+    } catch (error) {
+      setUrlImportError(error instanceof Error ? error.message : "Unable to read that page.");
+    } finally {
+      setUrlImportBusy(false);
+    }
+  }, [urlToRead]);
 
   const fetchStats = useCallback(async () => {
     try {
@@ -197,14 +409,14 @@ export function App() {
       searchMode: SearchMode,
       t0: number,
       refresh = false,
+      searchFilters: SearchFilters = filters,
     ) => {
       try {
+        const params = new URLSearchParams({ q: cleanQuery, mode: searchMode });
+        if (refresh) params.set("refresh", "true");
+        appendFilterParams(params, searchFilters);
         const res = await fetch(
-          apiUrl(
-            `/search?q=${encodeURIComponent(cleanQuery)}&mode=${encodeURIComponent(searchMode)}${
-              refresh ? "&refresh=true" : ""
-            }`,
-          ),
+          apiUrl(`/search?${params.toString()}`),
         );
         const data = await res.json().catch(() => null);
         if (!res.ok) {
@@ -218,7 +430,7 @@ export function App() {
         setAnswer(nextAnswer);
         setQueryEvaluation(nextEval);
         setElapsedMs(Math.round(performance.now() - t0));
-        saveCachedSearch(cleanQuery, searchMode, nextResults, nextAnswer, nextEval);
+        saveCachedSearch(cleanQuery, searchMode, nextResults, nextAnswer, nextEval, searchFilters);
       } catch (err) {
         setErrorMsg(
           err instanceof Error ? err.message : "Search request failed",
@@ -228,7 +440,7 @@ export function App() {
         setCrawling(false);
       }
     },
-    [],
+    [filters],
   );
 
   const runSearch = useCallback(
@@ -237,6 +449,7 @@ export function App() {
       targetMode: SearchMode = mode,
       pushUrl = true,
       refresh = false,
+      searchFilters: SearchFilters = filters,
     ) => {
       const cleanQuery = rawQuery.trim();
       if (!cleanQuery) return;
@@ -253,21 +466,20 @@ export function App() {
       setStatusText("");
       setCrawlItems([]);
       setErrorMsg(null);
-    setRetryCountdown(null);
       setRetryCountdown(null);
       setSelectedIdx(-1);
 
       saveRecent(cleanQuery);
 
       if (pushUrl) {
-        const params = new URLSearchParams();
-        params.set("q", cleanQuery);
+        const params = new URLSearchParams({ q: cleanQuery });
         if (targetMode !== "all") params.set("mode", targetMode);
+        appendFilterParams(params, searchFilters);
         window.history.pushState(null, "", `?${params.toString()}`);
       }
 
       if (!refresh) {
-        const cached = loadCachedSearch(cleanQuery, targetMode);
+        const cached = loadCachedSearch(cleanQuery, targetMode, searchFilters);
         if (cached) {
           setResults(cached.results);
           setAnswer(cached.answer);
@@ -284,11 +496,10 @@ export function App() {
       setQueryEvaluation(null);
       setElapsedMs(null);
 
-      const streamUrl = apiUrl(
-        `/search/stream?q=${encodeURIComponent(cleanQuery)}&mode=${encodeURIComponent(targetMode)}${
-          refresh ? "&refresh=true" : ""
-        }`,
-      );
+      const streamParams = new URLSearchParams({ q: cleanQuery, mode: targetMode });
+      if (refresh) streamParams.set("refresh", "true");
+      appendFilterParams(streamParams, searchFilters);
+      const streamUrl = apiUrl(`/search/stream?${streamParams.toString()}`);
       const es = new EventSource(streamUrl);
       eventSourceRef.current = es;
       let finished = false;
@@ -482,6 +693,7 @@ export function App() {
           latestResults,
           latestAnswer,
           latestAnswer?.evaluation || doneEval || queryEvaluation,
+          searchFilters,
         );
         es.close();
         eventSourceRef.current = null;
@@ -492,11 +704,11 @@ export function App() {
         es.close();
         eventSourceRef.current = null;
         if (!finished) {
-          fallbackJsonSearch(cleanQuery, targetMode, t0, refresh);
+          fallbackJsonSearch(cleanQuery, targetMode, t0, refresh, searchFilters);
         }
       };
     },
-    [mode, stopStream, saveRecent, fetchStats, fallbackJsonSearch],
+    [mode, filters, stopStream, saveRecent, fetchStats, fallbackJsonSearch],
   );
 
   useEffect(() => {
@@ -527,11 +739,21 @@ export function App() {
       const q = (params.get("q") || "").trim();
       const m = (params.get("mode") || "all") as SearchMode;
       const validMode = SEARCH_MODES.some((sm) => sm.id === m) ? m : "all";
+      const urlFilters = filtersFromParams(params);
+      setFilters(urlFilters);
       if (q) {
-        runSearch(q, validMode, false);
+        runSearch(q, validMode, false, false, urlFilters);
       } else if (pageView === "architecture") {
         stopStream();
         setView("architecture");
+        setSearched(false);
+      } else if (pageView === "saved") {
+        stopStream();
+        setView("saved");
+        setSearched(false);
+      } else if (pageView === "playground") {
+        stopStream();
+        setView("playground");
         setSearched(false);
       } else {
         stopStream();
@@ -608,6 +830,26 @@ export function App() {
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  const handleOpenPlayground = () => {
+    stopStream();
+    setView("playground");
+    setSearched(false);
+    window.history.pushState(null, "", "?view=playground");
+  };
+
+  const handleOpenSaved = () => {
+    stopStream();
+    setView("saved");
+    setSearched(false);
+    window.history.pushState(null, "", "?view=saved");
+  };
+
+  const applyFilters = (nextFilters: SearchFilters) => {
+    setFilters(nextFilters);
+    setFiltersOpen(false);
+    if (activeQuery) runSearch(activeQuery, mode, true, false, nextFilters);
+  };
+
   const handleModeChange = (nextMode: SearchMode) => {
     setMode(nextMode);
     if (searched && activeQuery) {
@@ -615,21 +857,29 @@ export function App() {
     }
   };
 
+  const activeFilterCount = Object.values(filters).filter(Boolean).length;
+
   return (
-    <div className="min-h-screen bg-black text-white flex flex-col">
+    <div className="app-shell min-h-screen flex flex-col">
       <Header
         onGoHome={handleGoHome}
+        onOpenSaved={handleOpenSaved}
         onOpenStats={() => setStatsOpen(true)}
         onOpenArchitecture={handleOpenArchitecture}
-        onOpenPlayground={() => {
-          stopStream();
-          setView("playground");
-        }}
+        onOpenPlayground={handleOpenPlayground}
         currentView={view}
         pagesIndexed={stats?.pages_indexed}
+        savedCount={savedPages.length}
       />
 
-      {view === "playground" ? (
+      {view === "saved" ? (
+        <SavedLibraryView
+          pages={savedPages}
+          onUpdate={updateSavedPage}
+          onRemove={removeSavedPage}
+          onOpenReader={(target) => setReaderTarget(target)}
+        />
+      ) : view === "playground" ? (
         <PlaygroundView onBack={handleGoHome} />
       ) : view === "architecture" ? (
         <ArchitectureView
@@ -637,11 +887,11 @@ export function App() {
           pagesIndexed={stats?.pages_indexed}
         />
       ) : !searched ? (
-        <main className="flex-1 flex flex-col items-center justify-center px-4 pb-20">
-          <div className="w-full max-w-2xl flex flex-col items-center">
-            <h1 className="text-4xl sm:text-5xl font-semibold tracking-tight text-white mb-7">
-              Neutron
-            </h1>
+        <main className="home-main flex-1 px-4 sm:px-6 py-16 sm:py-24">
+          <div className="w-full max-w-3xl mx-auto">
+            <div className="home-kicker"><span className="kicker-rule" /> Open web research</div>
+            <h1 className="font-display home-title mt-5">Find the sources<br className="hidden sm:block" /> behind the story.</h1>
+            <p className="home-description mt-5 mb-8">A quieter way to search the open web, read original pages, and keep the evidence close.</p>
 
             <SearchBar
               query={query}
@@ -653,16 +903,16 @@ export function App() {
               inputRef={searchInputRef}
             />
 
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-1.5">
+            <div className="mt-4 flex flex-wrap items-center gap-1.5">
               {SEARCH_MODES.map((m) => (
                 <button
                   key={m.id}
                   type="button"
                   onClick={() => handleModeChange(m.id)}
-                  className={`px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                  className={`mode-chip ${
                     mode === m.id
-                      ? "bg-white text-black"
-                      : "text-neutral-400 hover:text-white hover:bg-white/[0.06]"
+                      ? "mode-chip-current"
+                      : ""
                   }`}
                 >
                   {m.label}
@@ -670,24 +920,60 @@ export function App() {
               ))}
             </div>
 
-            <div className="mt-7 flex flex-wrap items-center justify-center gap-2">
-              {trendingQueries.map((example) => (
-                <button
-                  key={example}
-                  type="button"
-                  onClick={() => runSearch(example, mode)}
-                  className="px-3 py-1 rounded-full border border-white/10 hover:border-white/30 text-xs text-neutral-400 hover:text-white transition-colors cursor-pointer"
-                >
-                  {example}
-                </button>
-              ))}
+            <SearchFilterControls
+              value={filters}
+              open={filtersOpen}
+              activeCount={activeFilterCount}
+              onToggle={() => setFiltersOpen((open) => !open)}
+              onChange={setFilters}
+              onApply={() => applyFilters(filters)}
+              onClear={() => applyFilters(EMPTY_FILTERS)}
+            />
+
+            {trendingQueries.length > 0 && (
+              <div className="mt-9">
+                <p className="eyebrow mb-3">A few places to begin</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {trendingQueries.map((example) => (
+                    <button key={example} type="button" onClick={() => runSearch(example, mode)} className="topic-chip">
+                      {example}<ArrowUpRight className="w-3 h-3" />
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="mt-8">
+              <button type="button" onClick={() => { setUrlImportOpen((open) => !open); setUrlImportError(null); }} className="text-sm font-medium text-accent hover:text-accent-strong inline-flex items-center gap-2">
+                <Link2 className="w-4 h-4" /> Read a page by URL
+              </button>
+              {urlImportOpen && (
+                <div className="url-import-card mt-3">
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="url"
+                      value={urlToRead}
+                      onChange={(event) => setUrlToRead(event.target.value)}
+                      onKeyDown={(event) => { if (event.key === "Enter") void readUrl(); }}
+                      placeholder="https://example.com/article"
+                      className="control-input flex-1"
+                      aria-label="Page URL to read"
+                    />
+                    <button type="button" onClick={() => void readUrl()} disabled={urlImportBusy || !urlToRead.trim()} className="button-primary whitespace-nowrap">
+                      {urlImportBusy ? "Fetching page…" : "Open reader"}
+                    </button>
+                  </div>
+                  <p className="mt-2 text-xs text-muted">Neutron checks that the page is public and follows its robots.txt rules.</p>
+                  {urlImportError && <p role="alert" className="mt-2 text-xs text-red-700">{urlImportError}</p>}
+                </div>
+              )}
             </div>
           </div>
         </main>
       ) : (
         <main className="flex-1 w-full">
-          <div className="border-b border-white/10 bg-black">
-            <div className="max-w-4xl mx-auto px-4 sm:px-6 pt-4 pb-3 space-y-3">
+          <div className="results-toolbar">
+            <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-4 pb-4 space-y-3">
               <SearchBar
                 query={query}
                 onChange={setQuery}
@@ -699,75 +985,42 @@ export function App() {
                 inputRef={searchInputRef}
               />
 
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                {SEARCH_MODES.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => handleModeChange(m.id)}
-                    className={`px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                      mode === m.id
-                        ? "bg-white text-black"
-                        : "text-neutral-400 hover:text-white hover:bg-white/[0.06]"
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {SEARCH_MODES.map((m) => (
+                    <button key={m.id} type="button" onClick={() => handleModeChange(m.id)} className={`mode-chip ${mode === m.id ? "mode-chip-current" : ""}`}>
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+                <SearchFilterControls
+                  value={filters}
+                  open={filtersOpen}
+                  activeCount={activeFilterCount}
+                  onToggle={() => setFiltersOpen((open) => !open)}
+                  onChange={setFilters}
+                  onApply={() => applyFilters(filters)}
+                  onClear={() => applyFilters(EMPTY_FILTERS)}
+                />
               </div>
             </div>
           </div>
 
-          <div className="max-w-3xl mx-auto px-4 sm:px-6 pt-5 pb-16">
-            <div className="flex items-center justify-between text-xs text-neutral-500 mb-3 flex-wrap gap-2">
+          <div className="max-w-4xl mx-auto px-4 sm:px-6 pt-7 pb-20">
+            <div className="flex items-center justify-between text-xs text-muted mb-4 flex-wrap gap-3">
               <div className="flex items-center gap-2.5 flex-wrap">
-                <span>
-                  {loading && results.length === 0
-                    ? slowWake
-                      ? "Waking backend services..."
-                      : "Searching..."
-                    : `${results.length} ${results.length === 1 ? "result" : "results"}${
-                        elapsedMs !== null ? ` · ${(elapsedMs / 1000).toFixed(2)}s` : ""
-                      }`}
-                </span>
-                {queryEvaluation && !loading && (
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-mono-tech border ${
-                      queryEvaluation.relevance_grade === "High"
-                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
-                        : queryEvaluation.relevance_grade === "Low"
-                        ? "border-rose-500/30 bg-rose-500/10 text-rose-300"
-                        : "border-amber-500/30 bg-amber-500/10 text-amber-300"
-                    }`}
-                    title={
-                      queryEvaluation.evaluation_summary ||
-                      `Relevance: ${queryEvaluation.relevance_grade} · Confidence: ${
-                        queryEvaluation.confidence_percent ??
-                        Math.round(queryEvaluation.confidence_score * 100)
-                      }%`
-                    }
-                  >
-                    <span>Relevance: {queryEvaluation.relevance_grade}</span>
-                    <span className="opacity-75">
-                      ({queryEvaluation.confidence_percent ??
-                        Math.round(queryEvaluation.confidence_score * 100)}
-                      %)
-                    </span>
-                    <span className="opacity-60 text-[9.5px]">
-                      cov: {Math.round(queryEvaluation.query_coverage * 100)}%
-                    </span>
-                  </span>
-                )}
+                <span>{loading && results.length === 0 ? (slowWake ? "Waking search services…" : "Searching the index…") : `${results.length} ${results.length === 1 ? "source" : "sources"}${elapsedMs !== null ? ` · ${(elapsedMs / 1000).toFixed(2)}s` : ""}`}</span>
+                {crawling && <span className="live-indicator"><span /> Checking live sources</span>}
               </div>
               {activeQuery && !loading && (
                 <button
                   type="button"
                   onClick={() => runSearch(activeQuery, mode, false, true)}
-                  className="inline-flex items-center gap-1.5 text-neutral-500 hover:text-white transition-colors cursor-pointer"
+                  className="text-muted hover:text-ink transition-colors inline-flex items-center gap-1.5"
                   title="Re-crawl live sources and refresh summary"
                 >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>Refresh</span>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Refresh sources</span>
                 </button>
               )}
             </div>
@@ -779,21 +1032,21 @@ export function App() {
             />
 
             {errorMsg && (
-              <div className="surface-card rounded-lg p-4 mb-5 text-sm text-neutral-300 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="notice-card mb-5 text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
-                  <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-pulse shrink-0" />
+                  <span className="w-2 h-2 rounded-full bg-amber-600 shrink-0" />
                   <span>{errorMsg}</span>
                 </div>
                 {retryCountdown !== null && retryCountdown > 0 && (
                   <div className="flex items-center gap-2 text-xs shrink-0 self-end sm:self-auto">
-                    <span className="text-neutral-400">Auto-retrying in {retryCountdown}s</span>
+                    <span className="text-muted">Retrying in {retryCountdown}s</span>
                     <button
                       type="button"
                       onClick={() => {
                         setRetryCountdown(null);
                         runSearch(activeQuery, mode, false, true);
                       }}
-                      className="px-2.5 py-1 rounded bg-white text-black font-medium hover:bg-neutral-200 transition-colors cursor-pointer"
+                      className="button-secondary px-3 py-1.5"
                     >
                       Retry now
                     </button>
@@ -819,6 +1072,8 @@ export function App() {
                     index={idx}
                     query={activeQuery}
                     selected={idx === selectedIdx}
+                    saved={savedPages.some((page) => page.url === result.url)}
+                    onSave={() => toggleSavedPage(result)}
                     onOpenReader={(target) => setReaderTarget(target)}
                   />
                 ))}
@@ -828,13 +1083,13 @@ export function App() {
                 {retryCountdown !== null && retryCountdown > 0 ? (
                   <div className="flex flex-col items-center justify-center">
                     <div className="w-5 h-5 border-2 border-white/20 border-t-white rounded-full animate-spin mb-3" />
-                    <p className="text-sm text-neutral-300">
-                      Cloud backend nodes are spinning up. Retrying search in {retryCountdown}s...
+                    <p className="text-sm text-muted">
+                      Search services are waking. Retrying in {retryCountdown}s…
                     </p>
                   </div>
                 ) : (
                   <>
-                    <p className="text-sm text-neutral-300">
+                    <p className="text-sm text-muted">
                       No matching pages found for &ldquo;{activeQuery}&rdquo;.
                     </p>
                     <div className="mt-4 flex items-center justify-center gap-3 text-xs">
@@ -842,7 +1097,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => handleModeChange("all")}
-                          className="px-3 py-1.5 rounded-md border border-white/15 hover:border-white/35 text-white transition-colors cursor-pointer"
+                          className="button-secondary px-3 py-1.5"
                         >
                           Search all sources
                         </button>
@@ -850,7 +1105,7 @@ export function App() {
                       <button
                         type="button"
                         onClick={() => runSearch(activeQuery, mode)}
-                        className="px-3 py-1.5 rounded-md bg-white text-black font-medium hover:bg-neutral-200 transition-colors cursor-pointer"
+                        className="button-primary px-3 py-1.5"
                       >
                         Retry
                       </button>
@@ -863,29 +1118,10 @@ export function App() {
         </main>
       )}
 
-      <footer className="border-t border-white/[0.08] py-4 px-4 sm:px-6 text-center text-xs text-neutral-500">
+      <footer className="site-footer">
         <span>Neutron</span>
-        <span className="mx-2 text-neutral-700">·</span>
-        <button
-          type="button"
-          onClick={handleOpenArchitecture}
-          className="hover:text-neutral-300 transition-colors cursor-pointer"
-        >
-          Architecture
-        </button>
-        <span className="mx-2 text-neutral-700">·</span>
-        <a href={apiUrl("/privacy")} className="hover:text-neutral-300 transition-colors">
-          Privacy
-        </a>
-        <span className="mx-2 text-neutral-700">·</span>
-        <a
-          href={apiUrl("/docs")}
-          target="_blank"
-          rel="noreferrer"
-          className="hover:text-neutral-300 transition-colors"
-        >
-          API
-        </a>
+        <span>Private by design · Sources always visible</span>
+        <a href={apiUrl("/privacy")}>Privacy</a>
       </footer>
 
       <DocumentModal

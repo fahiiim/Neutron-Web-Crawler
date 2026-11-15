@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { BookOpen, Check, Copy, ExternalLink } from "lucide-react";
+import { Bookmark, BookmarkCheck, BookOpen, Check, Copy, ExternalLink } from "lucide-react";
 import type { SearchResult } from "../types";
 import type { ReaderTarget } from "./DocumentModal";
 import {
@@ -14,6 +14,8 @@ interface ResultCardProps {
   index: number;
   query?: string;
   selected?: boolean;
+  saved?: boolean;
+  onSave: () => void;
   onOpenReader: (target: ReaderTarget) => void;
 }
 
@@ -47,6 +49,8 @@ export const ResultCard: React.FC<ResultCardProps> = ({
   index,
   query = "",
   selected = false,
+  saved = false,
+  onSave,
   onOpenReader,
 }) => {
   const [copied, setCopied] = useState(false);
@@ -76,37 +80,33 @@ export const ResultCard: React.FC<ResultCardProps> = ({
 
   return (
     <article
-      className={`py-5 border-b border-white/[0.08] last:border-b-0 transition-colors ${
-        selected ? "bg-white/[0.03] -mx-3 px-3 rounded-lg" : ""
-      }`}
+      className={`result-card ${selected ? "result-card-selected" : ""}`}
     >
-      <div className="flex items-center gap-2 text-xs text-neutral-500 mb-1">
-        <span className="font-mono-tech text-[11px] text-neutral-600">
-          {index + 1}.
-        </span>
-        <span className="truncate font-mono-tech text-[11px] text-neutral-400">
+      <div className="source-line mb-2">
+        <span className="result-number">{String(index + 1).padStart(2, "0")}</span>
+        <span className="truncate">
           {displayUrl}
         </span>
         {crawledAge && (
-          <span className="shrink-0 font-mono-tech text-[11px] text-neutral-600">
-            · {crawledAge}
+          <span className="shrink-0">
+            · Fetched {crawledAge}
           </span>
         )}
       </div>
 
-      <h3 className="text-[17px] font-medium leading-snug">
+      <h3 className="result-title">
         <a
           href={safeHref}
           target="_blank"
           rel="noreferrer"
-          className="text-white hover:underline underline-offset-4 decoration-white/40"
+          className="text-ink hover:text-accent transition-colors"
         >
           {result.title || result.url}
         </a>
       </h3>
 
       {safeSnippet && (
-        <p className="mt-1.5 text-sm leading-relaxed text-neutral-400">
+        <p className="mt-2 text-sm leading-6 text-muted">
           {renderHighlightedSnippet(safeSnippet, query)}
         </p>
       )}
@@ -116,7 +116,7 @@ export const ResultCard: React.FC<ResultCardProps> = ({
           {result.highlights.map((hl, i) => (
             <div
               key={i}
-              className="text-xs text-neutral-300 bg-white/[0.03] border-l-2 border-neutral-500 pl-2.5 py-1 italic rounded-r"
+              className="result-highlight"
             >
               "{cleanSnippetText(hl)}"
             </div>
@@ -126,7 +126,7 @@ export const ResultCard: React.FC<ResultCardProps> = ({
 
       {result.subpages && result.subpages.length > 0 && (
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <span className="text-[10px] font-mono-tech text-neutral-500 uppercase tracking-wider mr-1">
+          <span className="text-[10px] font-medium text-muted uppercase tracking-wider mr-1">
             Subpages:
           </span>
           {result.subpages.map((sp, i) => (
@@ -135,18 +135,18 @@ export const ResultCard: React.FC<ResultCardProps> = ({
               href={safeHttpUrl(sp.url)}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 text-[11px] font-mono-tech text-neutral-300 bg-white/[0.04] hover:bg-white/[0.08] hover:text-white px-2 py-0.5 rounded border border-white/[0.06] transition-colors"
+              className="subpage-chip"
             >
               <span className="truncate max-w-[200px]">
                 {sp.title || sp.url.split("/").pop() || sp.url}
               </span>
-              <ExternalLink className="w-2.5 h-2.5 text-neutral-500 shrink-0" />
+              <ExternalLink className="w-2.5 h-2.5 shrink-0" />
             </a>
           ))}
         </div>
       )}
 
-      <div className="mt-2.5 flex items-center gap-4 text-xs text-neutral-500">
+      <div className="mt-3 flex items-center gap-5 text-xs">
         <button
           type="button"
           onClick={() =>
@@ -156,16 +156,21 @@ export const ResultCard: React.FC<ResultCardProps> = ({
               title: result.title,
             })
           }
-          className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
+          className="result-action"
         >
           <BookOpen className="w-3.5 h-3.5" />
           <span>Reader</span>
         </button>
 
+        <button type="button" onClick={onSave} className={`result-action ${saved ? "result-action-saved" : ""}`}>
+          {saved ? <BookmarkCheck className="w-3.5 h-3.5" /> : <Bookmark className="w-3.5 h-3.5" />}
+          <span>{saved ? "Saved" : "Save"}</span>
+        </button>
+
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1.5 hover:text-white transition-colors cursor-pointer"
+          className="result-action"
         >
           {copied ? (
             <>
@@ -184,7 +189,7 @@ export const ResultCard: React.FC<ResultCardProps> = ({
           href={safeHref}
           target="_blank"
           rel="noreferrer"
-          className="inline-flex items-center gap-1 hover:text-white transition-colors"
+          className="result-action"
         >
           <span>Open</span>
           <ExternalLink className="w-3 h-3" />

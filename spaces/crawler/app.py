@@ -36,6 +36,7 @@ try:
     from .parser import is_waf_or_empty_page, parse_page_content
     from .robots import robots_manager
     from .sitemap import discover_sitemap_urls
+    from .url_safety import normalize_public_http_url
     from .synthesis import (
         MODE_DOMAINS,
         attach_synthesis_and_excerpts,
@@ -61,6 +62,7 @@ except ImportError:
     from parser import is_waf_or_empty_page, parse_page_content
     from robots import robots_manager
     from sitemap import discover_sitemap_urls
+    from url_safety import normalize_public_http_url
     from synthesis import (
         MODE_DOMAINS,
         attach_synthesis_and_excerpts,
@@ -197,12 +199,29 @@ async def fetch_with_retry(
     max_retries: int = settings.MAX_RETRY_ATTEMPTS,
     base_timeout: float = settings.FETCH_TIMEOUT_SECONDS,
 ) -> Optional[Any]:
-    """Fetch a URL with Chrome TLS impersonation and exponential backoff retries."""
+    """Fetch a prevalidated page, validating every redirect before following it."""
     attempts = max(1, max_retries)
     for attempt in range(attempts):
         timeout = base_timeout + (attempt * 1.5)
         try:
-            response = await session.get(url, timeout=timeout)
+            current_url = url
+            response = None
+            for redirect_count in range(6):
+                response = await session.get(
+                    current_url,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+                if response.status_code not in (301, 302, 303, 307, 308):
+                    break
+                location = response.headers.get("location")
+                if not location or redirect_count == 5:
+                    return response
+                next_url = urllib.parse.urljoin(current_url, location)
+                current_url = await normalize_public_http_url(next_url)
+                if not await robots_manager.is_allowed(current_url):
+                    logger.info("redirect_robots_disallowed", url=current_url)
+                    return None
             if response.status_code == 200:
                 return response
             if response.status_code in (429, 502, 503, 504) and attempt < attempts - 1:
@@ -818,7 +837,11 @@ async def fetch_and_index_document(
     include_full_text: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Fetch URL with TLS impersonation, retry, dedup, parse, and index."""
-    canonical = canonicalize_url(url) or url
+    try:
+        canonical = await normalize_public_http_url(canonicalize_url(url) or url)
+    except ValueError as exc:
+        logger.info("unsafe_or_invalid_url_skipped", url=url, reason=str(exc))
+        return None
     domain_host = extract_domain_host(canonical)
     try:
         if fast_live and domain_host in _get_active_waf_domains():

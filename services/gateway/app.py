@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 import json
 import time
 from typing import Any, AsyncGenerator, Coroutine, Dict, List, Optional, Tuple, Union
+import urllib.parse
 import uuid
 
 from connectrpc.code import Code
@@ -26,6 +27,7 @@ import structlog
 
 from neutron_rpc.neutron.v1 import neutron_connect, neutron_pb
 from services.common.config import GatewayServiceSettings
+from spaces.crawler.url_safety import normalize_public_http_url
 from services.common.rpc import (
     answer_to_proto,
     configure_cors,
@@ -91,6 +93,76 @@ def _ephemeral_key(request: Request) -> str:
 
 
 limiter = Limiter(key_func=_ephemeral_key)
+
+
+async def _validate_public_http_url(raw_url: str) -> str:
+    """Normalize a user supplied URL and reject private or non-web destinations."""
+    try:
+        return await normalize_public_http_url(raw_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _matches_search_filters(
+    url: str,
+    crawled_at: str = "",
+    *,
+    include_domains: Optional[List[str]] = None,
+    exclude_domains: Optional[List[str]] = None,
+    category: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> bool:
+    """Apply the same lightweight filters to freshly crawled pages as to FTS hits."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        full_url = url.lower()
+    except ValueError:
+        return False
+
+    def _domain_matches(domain: str) -> bool:
+        normalized = domain.strip().lower().removeprefix("www.").strip(".")
+        return bool(normalized) and (host == normalized or host.endswith("." + normalized))
+
+    if include_domains and not any(_domain_matches(domain) for domain in include_domains):
+        return False
+    if exclude_domains and any(_domain_matches(domain) for domain in exclude_domains):
+        return False
+
+    cat = (category or "").strip().lower()
+    if cat == "github" and host != "github.com" and not host.endswith(".github.com"):
+        return False
+    if cat in {"research", "research paper", "paper", "arxiv"} and not (
+        host == "arxiv.org"
+        or host.endswith(".edu")
+        or host in {"nature.com", "science.org"}
+        or host.endswith((".nature.com", ".science.org"))
+    ):
+        return False
+    if cat == "news" and not any(
+        marker in full_url for marker in ("/news/", "/article/", "bbc.", "reuters.com", "nytimes.com")
+    ):
+        return False
+    if cat == "blog" and not any(
+        marker in full_url for marker in ("/blog/", "medium.com", "substack.com", "dev.to")
+    ):
+        return False
+
+    stamp = (crawled_at or "").strip().replace("T", " ")
+    if start_date:
+        start = start_date.strip().replace("T", " ")
+        if len(start) == 10:
+            start += " 00:00:00"
+        if stamp and stamp < start:
+            return False
+    if end_date:
+        end = end_date.strip().replace("T", " ")
+        if len(end) == 10:
+            end += " 23:59:59"
+        if stamp and stamp > end:
+            return False
+    return True
 
 
 class _PrivacyHeadersMiddleware(BaseHTTPMiddleware):
@@ -322,6 +394,19 @@ async def _execute_gateway_search(
                     await asyncio.sleep(2.0)
                 else:
                     logger.warning("gateway_crawler_rpc_failed", request_id=request_id, error=str(exc))
+    live_proto_docs = [
+        doc
+        for doc in live_proto_docs
+        if _matches_search_filters(
+            doc.url,
+            doc.crawled_at,
+            include_domains=include_domains,
+            exclude_domains=exclude_domains,
+            category=category,
+            start_date=start_published_date,
+            end_date=end_published_date,
+        )
+    ]
     crawl_ms = round((time.perf_counter() - crawl_t0) * 1000)
 
     if not search_ok and not live_proto_docs:
@@ -945,15 +1030,20 @@ async def agent_post_search(
 
 
 @app.post("/contents")
+@limiter.limit(settings.RATE_LIMIT_CONTENTS)
 async def contents_endpoint(
     request: Request,
     body: ContentsRequest,
 ) -> Dict[str, Any]:
-    """Agent batch content extraction returning clean Markdown, highlights, and subpages."""
+    """Read indexed pages and optionally crawl a small number of missing URLs."""
     req_id = getattr(request.state, "request_id", None)
     clean_urls = [u.strip() for u in body.urls if u and u.strip()][:20]
     if not clean_urls:
         return {"results": []}
+
+    livecrawl = (body.livecrawl or "fallback").strip().lower()
+    if livecrawl not in {"always", "fallback", "never"}:
+        raise HTTPException(status_code=400, detail="livecrawl must be always, fallback, or never.")
 
     hl_query = ""
     if body.highlights and isinstance(body.highlights, dict):
@@ -968,23 +1058,62 @@ async def contents_endpoint(
         )
 
     try:
-        resp = await _get_search_client().batch_get_documents(
-            neutron_pb.BatchGetDocumentsRequest(
-                urls=clean_urls,
-                highlight_query=hl_query,
-                max_characters=body.max_characters or 3000,
-                subpages=int(body.subpages or 0),
-                subpage_targets=targets,
-            ),
-            headers=_rpc_headers(req_id),
-        )
+        search_client = _get_search_client()
+        headers = _rpc_headers(req_id)
+
+        async def _load_contents() -> Any:
+            return await search_client.batch_get_documents(
+                neutron_pb.BatchGetDocumentsRequest(
+                    urls=clean_urls,
+                    highlight_query=hl_query,
+                    max_characters=max(100, min(int(body.max_characters or 3000), 20000)),
+                    subpages=max(0, min(int(body.subpages or 0), 5)),
+                    subpage_targets=targets,
+                ),
+                headers=headers,
+            )
+
+        resp = await _load_contents()
+        indexed_urls = {d.url.rstrip("/").lower() for d in resp.documents if d.url}
+        crawl_urls = []
+        if livecrawl == "always":
+            crawl_urls = clean_urls
+        elif livecrawl == "fallback":
+            crawl_urls = [u for u in clean_urls if u.rstrip("/").lower() not in indexed_urls]
+        crawl_urls = crawl_urls[:3]
+
+        crawl_notices: List[Dict[str, str]] = []
+        for raw_url in crawl_urls:
+            safe_url = await _validate_public_http_url(raw_url)
+            crawl_resp = await _get_crawler_client().crawl_url(
+                neutron_pb.CrawlUrlRequest(
+                    url=safe_url,
+                    query=hl_query,
+                    fast_live=True,
+                    include_full_text=True,
+                    check_robots=True,
+                    force_refresh=livecrawl == "always",
+                ),
+                headers=headers,
+            )
+            outcome = crawl_resp.outcome
+            if not outcome.ok:
+                crawl_notices.append({
+                    "url": safe_url,
+                    "status": "blocked" if outcome.robots_blocked else "unavailable",
+                    "detail": outcome.error or "The page could not be read.",
+                })
+
+        if crawl_urls:
+            resp = await _load_contents()
+
         return {
             "results": [
                 {
                     "id": d.url_hash or d.url,
                     "url": d.url,
                     "title": d.title,
-                    "publishedDate": d.crawled_at,
+                    "fetchedAt": d.crawled_at,
                     "author": "",
                     "score": d.score or 1.0,
                     "text": d.full_markdown if body.text is not False else "",
@@ -1000,8 +1129,12 @@ async def contents_endpoint(
                     ],
                 }
                 for d in resp.documents
-            ]
+            ],
+            "crawlNotices": crawl_notices,
+            "crawlLimited": len(crawl_urls) >= 3 and len(crawl_urls) < len(clean_urls),
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.warning("gateway_contents_rpc_failed", request_id=req_id, error=str(exc))
         raise HTTPException(status_code=502, detail=f"Search service error: {exc}")
@@ -1009,6 +1142,7 @@ async def contents_endpoint(
 
 @app.post("/findSimilar")
 @app.post("/find_similar")
+@limiter.limit(settings.RATE_LIMIT_SIMILAR)
 async def find_similar_endpoint(
     request: Request,
     body: FindSimilarRequest,
@@ -1107,6 +1241,8 @@ async def search_stream(
     type: str = Query("auto"),
     category: Optional[str] = Query(None),
     subpages: int = Query(0, ge=0, le=10),
+    start_published_date: Optional[str] = Query(None),
+    end_published_date: Optional[str] = Query(None),
     refresh: bool = Query(False),
     include_domains: Optional[str] = Query(None),
     exclude_domains: Optional[str] = Query(None),
@@ -1144,7 +1280,10 @@ async def search_stream(
         total_t0 = time.perf_counter()
         inc_tuple = tuple(sorted(inc_list or []))
         exc_tuple = tuple(sorted(exc_list or []))
-        stream_cache_key = ("stream", clean_query.lower(), mode, type, category, inc_tuple, exc_tuple)
+        stream_cache_key = (
+            "stream", clean_query.lower(), mode, type, category,
+            start_published_date, end_published_date, inc_tuple, exc_tuple,
+        )
         if not refresh:
             cached_stream = _search_cache.get(stream_cache_key)
             if cached_stream is not None:
@@ -1203,6 +1342,8 @@ async def search_stream(
                         exclude_domains=exc_list or [],
                         search_type=resolved_search_type,
                         category=category or "",
+                        start_published_date=start_published_date or "",
+                        end_published_date=end_published_date or "",
                         subpages=subpages,
                     ),
                     headers=headers,
@@ -1312,7 +1453,16 @@ async def search_stream(
                             oc = ev.outcome
                             pub_doc = proto_to_doc(oc.document, include_full_text=False)
                             live_url = pub_doc.get("url")
-                            if live_url:
+                            passes_filters = _matches_search_filters(
+                                live_url or "",
+                                pub_doc.get("crawled_at") or "",
+                                include_domains=inc_list,
+                                exclude_domains=exc_list,
+                                category=category,
+                                start_date=start_published_date,
+                                end_date=end_published_date,
+                            )
+                            if live_url and passes_filters:
                                 if live_url not in seen_urls:
                                     seen_urls.add(live_url)
                                     collected_proto.append(oc.document)
@@ -1333,7 +1483,8 @@ async def search_stream(
                                     }
                                 ),
                             }
-                            yield {"event": "live_result", "data": json.dumps(pub_doc)}
+                            if passes_filters:
+                                yield {"event": "live_result", "data": json.dumps(pub_doc)}
                         elif etype == "crawl_error":
                             oc = ev.outcome
                             yield {

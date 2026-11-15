@@ -1,6 +1,6 @@
 # Neutron v3.0: Distributed Web Search, Streaming Crawler & Cited Research Engine
 
-A **zero-telemetry** web search engine, real-time streaming crawler, and grounded research API built with **React + TypeScript**, **FastAPI + ConnectRPC/gRPC (Protobuf)**, **Turso (LibSQL FTS5 + Zstd)**, and optional **Gemini 2.5 Flash** synthesis—deployed for **\$0/month** on **Render Free Web Services + GitHub Pages**.
+Neutron is an open web search engine, real-time streaming crawler, and research API built with **React + TypeScript**, **FastAPI + ConnectRPC/gRPC (Protobuf)**, **Turso (LibSQL FTS5 + Zstd)**, and optional **Gemini 2.5 Flash** synthesis. The current deployment uses free-tier Render services and GitHub Pages; free services may sleep between requests.
 
 ---
 
@@ -74,7 +74,7 @@ For full component, sequence, ranking, database schema, security, and cold-start
 | `GET /trending` | GET | Top recent hot topics from Turso |
 | `GET /suggest?q=...` | GET | Query autocomplete suggestions |
 | `GET /search` | GET | Unified hybrid search JSON (`results`, `answer`, `timings`, `cache_hit`, `request_id`) |
-| `POST /search` | POST | **Unified Agent Retrieval search** (`type: auto|keyword|neural`, `numResults`, `category`, `contents`, `subpages`) |
+| `POST /search` | POST | **Unified Agent Retrieval search** (`type: auto|keyword`, `numResults`, `category`, `contents`, `subpages`; legacy `neural` is accepted as a keyword-search alias) |
 | `POST /contents` | POST | **Agent-grade batch document extraction** returning clean Markdown, highlights, and subpages |
 | `POST /findSimilar` | POST | **Similarity search** by seed URL topic and SimHash |
 | `GET /search/stream` | GET | Server-Sent Events (SSE) stream backed by `QueryIndex` + `CrawlerService.StreamCrawl` |
@@ -96,7 +96,7 @@ url = "https://neutron-gateway.onrender.com/search"
 # 1. Search with automated intent routing, subpage traversal & evaluation metrics:
 payload = {
     "query": "papers on autonomous agent reasoning",
-    "type": "auto",          # Heuristic router: "keyword" (BM25) vs "neural" (semantic hybrid)
+    "type": "auto",          # Automatic label; retrieval currently uses the FTS5 keyword index
     "category": "research paper",
     "numResults": 5,
     "contents": {
