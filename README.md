@@ -52,15 +52,18 @@ For full component, sequence, ranking, database schema, security, and cold-start
 ├── scripts/
 │   ├── gen_proto.py            # Regenerate ConnectRPC/Protobuf Python stubs
 │   ├── init_turso.py           # Initialize Turso FTS5 tables and triggers
-│   └── refresh_stale.py        # Re-crawl oldest Turso rows using current parser
+│   ├── refresh_stale.py        # Re-crawl oldest Turso rows using current parser
+│   └── security_guardrail.py   # Automated pre-commit & CI security and integrity scanner
 ├── tests/
 │   ├── test_core.py            # Parser, FTS5, ranking, Gemini synthesis, Bloom/SimHash & endpoint tests
-│   └── test_microservices.py   # Live Uvicorn Search <-> Crawler <-> Gateway ConnectRPC & SSE tests
+│   ├── test_microservices.py   # Live Uvicorn Search <-> Crawler <-> Gateway ConnectRPC & SSE tests
+│   ├── test_agent_retrieval.py # Agent retrieval protocol (/contents, /find_similar, routing, highlights)
+│   └── test_security_guardrail.py # Automated pre-commit integrity and malicious pattern tests
 ├── docs/
 │   ├── ARCHITECTURE.md         # Detailed high-level system architecture
 │   └── RENDER_DEPLOY.md        # Step-by-step Render + GitHub Pages setup
 ├── render.yaml                 # 3-service Render Free Blueprint
-└── .github/workflows/          # CI tests/migration (ci_cd.yml) & GitHub Pages build (deploy_pages.yml)
+└── .github/workflows/          # CI tests/migration (ci_cd.yml), Pages build (deploy_pages.yml) & security audit
 ```
 
 ---

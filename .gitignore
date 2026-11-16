@@ -12,9 +12,6 @@ frontend/node_modules/
 frontend/dist/
 
 # Security Hardening: Block Trojan vectors & unintended auto-executables
-.vscode/tasks.json
-.vscode/launch.json
-.vscode/eslint*
 *.bat
 *.cmd
 *.vbs
@@ -40,3 +37,4 @@ config.bat
 *.fls
 *.fdb_latexmk
 *.synctex.gz
+node_modules
