@@ -76,13 +76,15 @@ async def main() -> None:
 
         statements = split_sql_statements(sql_content)
         print(f"Executing {len(statements)} schema statements...")
+        failures = []
 
         for i, stmt in enumerate(statements, 1):
             try:
                 await client.execute(stmt)
                 print(f"  [{i}/{len(statements)}] Executed statement successfully.")
             except Exception as exc:
-                print(f"  [{i}/{len(statements)}] Warning on statement: {exc}")
+                print(f"  [{i}/{len(statements)}] Failed statement: {exc}")
+                failures.append((i, str(exc)))
 
         rs = await client.execute(
             "SELECT name FROM sqlite_master WHERE type IN ('table', 'view', 'index');"
@@ -91,6 +93,22 @@ async def main() -> None:
         print("\nVerified Schema Objects in Turso:")
         for obj in objects:
             print(f"  ✓ {obj}")
+
+        required_objects = {
+            "domains",
+            "frontier_queue",
+            "search_index",
+            "page_payloads",
+            "search_fts",
+            "hot_topics",
+        }
+        missing_objects = sorted(required_objects.difference(objects))
+        if failures or missing_objects:
+            if missing_objects:
+                print(f"\nMissing required schema objects: {', '.join(missing_objects)}")
+            if failures:
+                print(f"\nMigration failed for {len(failures)} statement(s).")
+            sys.exit(1)
 
         print("\nTurso LibSQL FTS5 Schema initialized successfully!")
     finally:

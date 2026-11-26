@@ -56,6 +56,11 @@ try:
 except ImportError:
     from config import settings
 
+try:
+    from .url_safety import normalize_public_http_url
+except ImportError:
+    from url_safety import normalize_public_http_url
+
 logger = structlog.get_logger("neutron.renderer")
 
 
@@ -245,8 +250,10 @@ async def render_page_endpoint(request: RenderRequest) -> Dict[str, Any]:
     if _shared_browser is None:
         raise HTTPException(status_code=503, detail="Chromium browser not available")
 
-    if not request.url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="Only http/https URLs are supported")
+    try:
+        safe_url = await normalize_public_http_url(request.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     async with _render_semaphore:
         context: BrowserContext = await _shared_browser.new_context(
@@ -255,20 +262,56 @@ async def render_page_endpoint(request: RenderRequest) -> Dict[str, Any]:
                 "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
             ),
             viewport={"width": 1280, "height": 720},
+            service_workers="block",
         )
         page = await context.new_page()
+        cdp_session = await context.new_cdp_session(page)
+        pending_request_tasks: set[asyncio.Task] = set()
 
-        async def route_interceptor(route: Any) -> None:
-            if route.request.resource_type in ("image", "media", "font", "stylesheet"):
-                await route.abort()
-            else:
-                await route.continue_()
+        async def intercept_network_request(event: Dict[str, Any]) -> None:
+            request_id = event.get("requestId")
+            try:
+                resource_type = event.get("resourceType")
+                if resource_type in {"Image", "Media", "Font", "Stylesheet"}:
+                    await cdp_session.send(
+                        "Fetch.failRequest",
+                        {"requestId": request_id, "errorReason": "BlockedByClient"},
+                    )
+                    return
+                await normalize_public_http_url(event["request"]["url"])
+                await cdp_session.send("Fetch.continueRequest", {"requestId": request_id})
+            except ValueError:
+                try:
+                    await cdp_session.send(
+                        "Fetch.failRequest",
+                        {"requestId": request_id, "errorReason": "BlockedByClient"},
+                    )
+                except Exception:
+                    pass
+            except Exception as exc:
+                logger.debug("renderer_request_intercept_failed", error=str(exc))
+                try:
+                    await cdp_session.send(
+                        "Fetch.failRequest",
+                        {"requestId": request_id, "errorReason": "BlockedByClient"},
+                    )
+                except Exception:
+                    pass
 
-        await page.route("**/*", route_interceptor)
+        def queue_network_request(event: Dict[str, Any]) -> None:
+            task = asyncio.create_task(intercept_network_request(event))
+            pending_request_tasks.add(task)
+            task.add_done_callback(pending_request_tasks.discard)
+
+        async def block_websocket(websocket_route: Any) -> None:
+            await websocket_route.close(code=1008, reason="WebSockets are disabled in the renderer.")
 
         try:
+            cdp_session.on("Fetch.requestPaused", queue_network_request)
+            await cdp_session.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
+            await page.route_web_socket("**/*", block_websocket)
             await page.goto(
-                request.url,
+                safe_url,
                 wait_until="domcontentloaded",
                 timeout=settings.RENDER_TIMEOUT_MS,
             )
@@ -305,6 +348,12 @@ async def render_page_endpoint(request: RenderRequest) -> Dict[str, Any]:
             raise HTTPException(status_code=500, detail=f"Rendering error: {exc}")
         finally:
             await page.close()
+            if pending_request_tasks:
+                await asyncio.gather(*pending_request_tasks, return_exceptions=True)
+            try:
+                await cdp_session.detach()
+            except Exception:
+                pass
             await context.close()
 
 

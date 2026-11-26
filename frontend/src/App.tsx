@@ -21,7 +21,7 @@ import type {
   SearchResult,
   SavedPage,
 } from "./types";
-import { apiUrl, setApiBaseUrl } from "./utils/api";
+import { apiUrl } from "./utils/api";
 import { safeHttpUrl } from "./utils/format";
 
 const SEARCH_MODES: { id: SearchMode; label: string }[] = [
@@ -730,11 +730,6 @@ export function App() {
   useEffect(() => {
     const syncFromUrl = () => {
       const params = new URLSearchParams(window.location.search);
-      const apiOverride = (params.get("api") || "").trim();
-      if (apiOverride) {
-        setApiBaseUrl(apiOverride);
-        fetchStats();
-      }
       const pageView = (params.get("view") || "").trim().toLowerCase();
       const q = (params.get("q") || "").trim();
       const m = (params.get("mode") || "all") as SearchMode;
@@ -1120,7 +1115,7 @@ export function App() {
 
       <footer className="site-footer">
         <span>Neutron</span>
-        <span>Private by design · Sources always visible</span>
+        <span>No accounts · Query trends are aggregated</span>
         <a href={apiUrl("/privacy")}>Privacy</a>
       </footer>
 

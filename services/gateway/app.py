@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import json
 import time
 from typing import Any, AsyncGenerator, Coroutine, Dict, List, Optional, Tuple, Union
@@ -27,6 +28,7 @@ import structlog
 
 from neutron_rpc.neutron.v1 import neutron_connect, neutron_pb
 from services.common.config import GatewayServiceSettings
+from spaces.crawler.dedup import canonicalize_url
 from spaces.crawler.url_safety import normalize_public_http_url
 from services.common.rpc import (
     answer_to_proto,
@@ -96,11 +98,29 @@ limiter = Limiter(key_func=_ephemeral_key)
 
 
 async def _validate_public_http_url(raw_url: str) -> str:
-    """Normalize a user supplied URL and reject private or non-web destinations."""
+    """Canonicalize a URL and reject private or non-web destinations before crawling."""
+    canonical = canonicalize_url(raw_url) or raw_url
     try:
-        return await normalize_public_http_url(raw_url)
+        return await normalize_public_http_url(canonical)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _parse_filter_datetime(value: str, *, end_of_day: bool = False) -> Optional[datetime]:
+    clean = (value or "").strip()
+    if not clean:
+        return None
+    if len(clean) == 10:
+        clean += "T23:59:59" if end_of_day else "T00:00:00"
+    if clean.endswith("Z"):
+        clean = f"{clean[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(clean)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
 
 
 def _matches_search_filters(
@@ -113,55 +133,61 @@ def _matches_search_filters(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
 ) -> bool:
-    """Apply the same lightweight filters to freshly crawled pages as to FTS hits."""
+    """Apply the same domain, source, and fetched-date filters to live crawl hits."""
     try:
         parsed = urllib.parse.urlsplit(url)
         host = (parsed.hostname or "").lower().removeprefix("www.")
-        full_url = url.lower()
+        path = parsed.path.lower()
     except ValueError:
         return False
 
-    def _domain_matches(domain: str) -> bool:
+    def domain_matches(domain: str) -> bool:
         normalized = domain.strip().lower().removeprefix("www.").strip(".")
         return bool(normalized) and (host == normalized or host.endswith("." + normalized))
 
-    if include_domains and not any(_domain_matches(domain) for domain in include_domains):
+    if include_domains and not any(domain_matches(domain) for domain in include_domains):
         return False
-    if exclude_domains and any(_domain_matches(domain) for domain in exclude_domains):
+    if exclude_domains and any(domain_matches(domain) for domain in exclude_domains):
         return False
 
-    cat = (category or "").strip().lower()
-    if cat == "github" and host != "github.com" and not host.endswith(".github.com"):
+    if parsed.scheme.lower() not in {"http", "https"} or not host:
         return False
-    if cat in {"research", "research paper", "paper", "arxiv"} and not (
+
+    source_type = (category or "").strip().lower()
+    if source_type == "github" and host != "github.com" and not host.endswith(".github.com"):
+        return False
+    if source_type in {"research", "research paper", "paper", "arxiv"} and not (
         host == "arxiv.org"
         or host.endswith(".edu")
         or host in {"nature.com", "science.org"}
         or host.endswith((".nature.com", ".science.org"))
     ):
         return False
-    if cat == "news" and not any(
-        marker in full_url for marker in ("/news/", "/article/", "bbc.", "reuters.com", "nytimes.com")
+    news_domains = ("bbc.com", "bbc.co.uk", "reuters.com", "nytimes.com")
+    is_news_domain = any(host == domain or host.endswith("." + domain) for domain in news_domains)
+    if source_type == "news" and not (
+        is_news_domain
+        or path in {"/news", "/article"}
+        or path.startswith(("/news/", "/article/"))
     ):
         return False
-    if cat == "blog" and not any(
-        marker in full_url for marker in ("/blog/", "medium.com", "substack.com", "dev.to")
-    ):
+    blog_domains = ("medium.com", "substack.com", "dev.to")
+    is_blog_domain = any(host == domain or host.endswith("." + domain) for domain in blog_domains)
+    if source_type == "blog" and not (is_blog_domain or path in {"/blog"} or path.startswith("/blog/")):
         return False
 
-    stamp = (crawled_at or "").strip().replace("T", " ")
-    if start_date:
-        start = start_date.strip().replace("T", " ")
-        if len(start) == 10:
-            start += " 00:00:00"
-        if stamp and stamp < start:
+    if start_date or end_date:
+        fetched = _parse_filter_datetime(crawled_at)
+        if fetched is None:
             return False
-    if end_date:
-        end = end_date.strip().replace("T", " ")
-        if len(end) == 10:
-            end += " 23:59:59"
-        if stamp and stamp > end:
-            return False
+        if start_date:
+            start = _parse_filter_datetime(start_date)
+            if start is None or fetched < start:
+                return False
+        if end_date:
+            end = _parse_filter_datetime(end_date, end_of_day=True)
+            if end is None or fetched > end:
+                return False
     return True
 
 
@@ -748,7 +774,7 @@ async def privacy_endpoint() -> str:
         "<title>Neutron Privacy</title></head><body style='background:#000000;color:#d4d4d4;"
         "font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Inter,sans-serif;max-width:640px;margin:64px auto;padding:0 24px;line-height:1.7;font-size:15px'>"
         "<h1 style='color:#ffffff;font-size:24px;font-weight:600;letter-spacing:-0.02em'>Neutron Privacy</h1>"
-        "<p>Zero Tracking. Zero Cookies. Zero server-side query telemetry.</p>"
+        "<p>Neutron does not create user accounts or personal search profiles. Search terms and frequency are stored in aggregate to power public trending topics; no user or session identifier is attached.</p>"
         "<p style='margin-top:28px'><a href='/' style='color:#ffffff;text-decoration:underline;text-underline-offset:4px'>&larr; Back to Neutron</a></p></body></html>"
     )
 
@@ -999,7 +1025,7 @@ async def agent_post_search(
             "url": doc.get("url"),
             "title": doc.get("title"),
             "score": doc.get("score"),
-            "publishedDate": doc.get("crawled_at"),
+            "fetchedAt": doc.get("crawled_at"),
             "author": doc.get("author") or "",
         }
         if body.contents:
@@ -1035,9 +1061,10 @@ async def contents_endpoint(
     request: Request,
     body: ContentsRequest,
 ) -> Dict[str, Any]:
-    """Read indexed pages and optionally crawl a small number of missing URLs."""
+    """Read indexed pages and optionally crawl a small number of public URLs."""
     req_id = getattr(request.state, "request_id", None)
-    clean_urls = [u.strip() for u in body.urls if u and u.strip()][:20]
+    raw_urls = [u.strip() for u in body.urls if u and u.strip()]
+    clean_urls = [canonicalize_url(url) or url for url in raw_urls[:20]]
     if not clean_urls:
         return {"results": []}
 
@@ -1060,52 +1087,66 @@ async def contents_endpoint(
     try:
         search_client = _get_search_client()
         headers = _rpc_headers(req_id)
+        max_characters = max(100, min(int(body.max_characters or 3000), 20000))
+        subpages = max(0, min(int(body.subpages or 0), 5))
 
-        async def _load_contents() -> Any:
+        async def load_contents() -> Any:
             return await search_client.batch_get_documents(
                 neutron_pb.BatchGetDocumentsRequest(
                     urls=clean_urls,
                     highlight_query=hl_query,
-                    max_characters=max(100, min(int(body.max_characters or 3000), 20000)),
-                    subpages=max(0, min(int(body.subpages or 0), 5)),
-                    subpage_targets=targets,
+                    max_characters=max_characters,
+                    subpages=subpages,
+                    subpage_targets=targets[:10],
                 ),
                 headers=headers,
             )
 
-        resp = await _load_contents()
-        indexed_urls = {d.url.rstrip("/").lower() for d in resp.documents if d.url}
-        crawl_urls = []
+        resp = await load_contents()
+        indexed_urls = {
+            canonicalize_url(document.url) or document.url
+            for document in resp.documents
+            if document.url
+        }
+        crawl_candidates: List[str] = []
         if livecrawl == "always":
-            crawl_urls = clean_urls
+            crawl_candidates = clean_urls
         elif livecrawl == "fallback":
-            crawl_urls = [u for u in clean_urls if u.rstrip("/").lower() not in indexed_urls]
-        crawl_urls = crawl_urls[:3]
+            crawl_candidates = [url for url in clean_urls if url not in indexed_urls]
 
+        crawl_urls = crawl_candidates[:3]
         crawl_notices: List[Dict[str, str]] = []
         for raw_url in crawl_urls:
             safe_url = await _validate_public_http_url(raw_url)
-            crawl_resp = await _get_crawler_client().crawl_url(
-                neutron_pb.CrawlUrlRequest(
-                    url=safe_url,
-                    query=hl_query,
-                    fast_live=True,
-                    include_full_text=True,
-                    check_robots=True,
-                    force_refresh=livecrawl == "always",
-                ),
-                headers=headers,
-            )
-            outcome = crawl_resp.outcome
-            if not outcome.ok:
+            try:
+                crawl_resp = await _get_crawler_client().crawl_url(
+                    neutron_pb.CrawlUrlRequest(
+                        url=safe_url,
+                        query=hl_query,
+                        fast_live=True,
+                        include_full_text=True,
+                        check_robots=True,
+                        force_refresh=livecrawl == "always",
+                    ),
+                    headers=headers,
+                )
+                outcome = crawl_resp.outcome
+                if not outcome.ok:
+                    crawl_notices.append({
+                        "url": safe_url,
+                        "status": "blocked" if outcome.robots_blocked else "unavailable",
+                        "detail": outcome.error or "The page could not be read.",
+                    })
+            except Exception as exc:
+                logger.warning("gateway_contents_crawl_failed", request_id=req_id, url=safe_url, error=str(exc))
                 crawl_notices.append({
                     "url": safe_url,
-                    "status": "blocked" if outcome.robots_blocked else "unavailable",
-                    "detail": outcome.error or "The page could not be read.",
+                    "status": "unavailable",
+                    "detail": "The page could not be read right now.",
                 })
 
         if crawl_urls:
-            resp = await _load_contents()
+            resp = await load_contents()
 
         return {
             "results": [
@@ -1131,7 +1172,7 @@ async def contents_endpoint(
                 for d in resp.documents
             ],
             "crawlNotices": crawl_notices,
-            "crawlLimited": len(crawl_urls) >= 3 and len(crawl_urls) < len(clean_urls),
+            "crawlLimited": len(crawl_candidates) > len(crawl_urls) or len(raw_urls) > len(clean_urls),
         }
     except HTTPException:
         raise
@@ -1177,7 +1218,7 @@ async def find_similar_endpoint(
                 "url": doc_dict.get("url"),
                 "title": doc_dict.get("title"),
                 "score": doc_dict.get("score"),
-                "publishedDate": doc_dict.get("crawled_at"),
+                "fetchedAt": doc_dict.get("crawled_at"),
                 "author": "",
                 "highlights": doc_dict.get("highlights") or [],
                 "subpages": doc_dict.get("subpages") or [],
@@ -1281,8 +1322,16 @@ async def search_stream(
         inc_tuple = tuple(sorted(inc_list or []))
         exc_tuple = tuple(sorted(exc_list or []))
         stream_cache_key = (
-            "stream", clean_query.lower(), mode, type, category,
-            start_published_date, end_published_date, inc_tuple, exc_tuple,
+            "stream",
+            clean_query.lower(),
+            mode,
+            type,
+            category,
+            start_published_date,
+            end_published_date,
+            subpages,
+            inc_tuple,
+            exc_tuple,
         )
         if not refresh:
             cached_stream = _search_cache.get(stream_cache_key)
@@ -1472,18 +1521,18 @@ async def search_stream(
                                         for d in collected_proto
                                     ]
                                 added_live = True
-                            yield {
-                                "event": "crawl_success",
-                                "data": json.dumps(
-                                    {
-                                        "url": ev.url,
-                                        "domain": oc.domain or ev.domain,
-                                        "title": pub_doc.get("title", oc.domain or ev.domain),
-                                        "duration_ms": int(oc.duration_ms),
-                                    }
-                                ),
-                            }
                             if passes_filters:
+                                yield {
+                                    "event": "crawl_success",
+                                    "data": json.dumps(
+                                        {
+                                            "url": ev.url,
+                                            "domain": oc.domain or ev.domain,
+                                            "title": pub_doc.get("title", oc.domain or ev.domain),
+                                            "duration_ms": int(oc.duration_ms),
+                                        }
+                                    ),
+                                }
                                 yield {"event": "live_result", "data": json.dumps(pub_doc)}
                         elif etype == "crawl_error":
                             oc = ev.outcome

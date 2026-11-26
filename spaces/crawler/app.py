@@ -401,14 +401,11 @@ async def privacy_endpoint() -> str:
         "a{color:#ffffff;text-decoration:underline;text-underline-offset:4px;}"
         "code{background:#111111;border:1px solid rgba(255,255,255,0.12);padding:2px 6px;border-radius:4px;color:#ffffff;}</style></head><body>"
         "<h1>Neutron Privacy</h1>"
-        "<p>Zero Tracking. Zero Cookies. Zero server-side query telemetry.</p>"
-        "<h2>What Is Not Collected</h2>"
-        "<ul><li>No client IP addresses written to disk or databases.</li>"
-        "<li>No cookies, advertising IDs, or third-party analytics scripts.</li>"
-        "<li>No outbound click-tracking redirects.</li></ul>"
+        "<p>Neutron has no user accounts or personal search profiles. Search terms and aggregate counts are stored to power public trending topics; no user or session identifier is attached.</p>"
+        "<p>Live discovery may send the query text from Neutron's server to public search providers. Hosting providers may process operational logs under their own policies. Neutron does not set tracking cookies or use advertising identifiers.</p>"
         "<h2>Local Browser Storage</h2>"
-        "<p>Recent search history stays strictly inside your browser's "
-        "<code>localStorage</code> and never leaves your device.</p>"
+        "<p>The older search page stores recent searches and its theme preference in your browser's "
+        "<code>localStorage</code>. This local copy does not change how search requests are processed by Neutron.</p>"
         "<p style='margin-top:32px;'><a href='/'>&larr; Back to Neutron</a></p></body></html>"
     )
 

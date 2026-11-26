@@ -76,6 +76,7 @@ class TestDedupAndCompression(unittest.TestCase):
 
     def test_extract_domain_host_strips_www_and_port(self):
         self.assertEqual(extract_domain_host("https://www.News.Example.com:8443/a"), "news.example.com")
+        self.assertEqual(extract_domain_host("https://[2606:4700:4700::1111]:8443/a"), "2606:4700:4700::1111")
         self.assertEqual(hash_domain("www.example.com"), hash_domain("example.com"))
 
     def test_hash_url_is_signed_64bit(self):
@@ -791,7 +792,7 @@ class TestFastAPIEndpoints(unittest.TestCase):
 
             privacy = client.get("/privacy")
             self.assertEqual(privacy.status_code, 200)
-            self.assertIn("Zero Tracking", privacy.text)
+            self.assertIn("stored in aggregate", privacy.text)
 
             trending = client.get("/trending")
             self.assertEqual(trending.status_code, 200)

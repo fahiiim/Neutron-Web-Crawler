@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
 from neutron_rpc.neutron.v1 import neutron_pb
-from services.gateway.app import app
+from services.gateway.app import _matches_search_filters, app
 from spaces.crawler.discovery import augment_link_query
 from spaces.crawler.parser import extract_subpage_candidates
 from spaces.crawler.synthesis import (
@@ -32,6 +32,33 @@ from spaces.crawler.synthesis import (
 class TestAgentRetrievalFeatures(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
+
+    def test_live_search_filters_match_domains_and_fetched_dates(self):
+        self.assertTrue(
+            _matches_search_filters(
+                "https://docs.example.com/article",
+                "2026-11-20T12:00:00Z",
+                include_domains=["example.com"],
+                start_date="2026-11-20",
+                end_date="2026-11-20",
+            )
+        )
+        self.assertFalse(
+            _matches_search_filters(
+                "https://example.com.attacker.net/article",
+                include_domains=["example.com"],
+            )
+        )
+        self.assertFalse(
+            _matches_search_filters(
+                "https://example.com/article",
+                include_domains=["example.com"],
+                end_date="2026-11-20",
+            )
+        )
+        self.assertFalse(
+            _matches_search_filters("https://notreuters.com/home", category="news")
+        )
 
     def test_extract_query_highlights_salience(self):
         text = (

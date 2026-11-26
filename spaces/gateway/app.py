@@ -173,7 +173,7 @@ async def privacy_endpoint() -> str:
         "<title>Neutron Privacy</title></head><body style='background:#000000;color:#d4d4d4;"
         "font-family:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Inter,sans-serif;max-width:640px;margin:64px auto;padding:0 24px;line-height:1.7;font-size:15px'>"
         "<h1 style='color:#ffffff;font-size:24px;font-weight:600;letter-spacing:-0.02em'>Neutron Privacy</h1>"
-        "<p>Zero Tracking. Zero Cookies. Zero server-side query telemetry.</p>"
+        "<p>Neutron has no user accounts or personal search profiles. Search terms and aggregate counts are stored to power public trending topics; no user or session identifier is attached. Live discovery may send query text from Neutron's server to public search providers.</p>"
         "<p style='margin-top:28px'><a href='/' style='color:#ffffff;text-decoration:underline;text-underline-offset:4px'>&larr; Back to Neutron</a></p></body></html>"
     )
 

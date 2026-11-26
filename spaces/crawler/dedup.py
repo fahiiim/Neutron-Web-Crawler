@@ -92,8 +92,7 @@ def hash_url(url: str) -> int:
 def extract_domain_host(url: str) -> str:
     """Extract normalized lowercase hostname (without port or 'www.') from a URL."""
     try:
-        netloc = urllib.parse.urlsplit(url).netloc.lower()
-        host = netloc.split("@")[-1].split(":")[0]
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
         if host.startswith("www."):
             host = host[4:]
         return host or "unknown"
