@@ -792,7 +792,7 @@ class TestFastAPIEndpoints(unittest.TestCase):
 
             privacy = client.get("/privacy")
             self.assertEqual(privacy.status_code, 200)
-            self.assertIn("stored in aggregate", privacy.text)
+            self.assertIn("aggregate counts are stored", privacy.text)
 
             trending = client.get("/trending")
             self.assertEqual(trending.status_code, 200)
