@@ -917,7 +917,7 @@ export function App() {
         currentView={view}
         pagesIndexed={stats?.pages_indexed}
         savedCount={savedPages.length}
-        tone={isHome ? "indigo" : "light"}
+        tone={isHome || view === "architecture" ? "indigo" : "light"}
       />
 
       {view === "saved" ? (
