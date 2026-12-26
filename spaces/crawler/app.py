@@ -7,6 +7,7 @@ import json
 import time
 from typing import Any, AsyncGenerator, Coroutine, Dict, List, Optional, Set, Tuple
 import urllib.parse
+import weakref
 
 from curl_cffi.requests import AsyncSession
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -30,13 +31,18 @@ try:
         hash_domain,
         hash_url,
     )
-    from .discovery import discover_seed_urls, discover_seed_urls_detailed
+    from .discovery import (
+        close_discovery_client,
+        discover_seed_urls,
+        discover_seed_urls_detailed,
+    )
     from .logging_utils import get_logger
     from .middleware import configure_middleware, limiter
-    from .parser import is_waf_or_empty_page, parse_page_content
+    from .parser import is_waf_challenge_page, is_waf_or_empty_page, parse_page_content
     from .robots import robots_manager
     from .sitemap import discover_sitemap_urls
     from .url_safety import normalize_public_http_url
+    from .wiki_search import get_prefetched_page
     from .synthesis import (
         MODE_DOMAINS,
         attach_synthesis_and_excerpts,
@@ -56,13 +62,18 @@ except ImportError:
         hash_domain,
         hash_url,
     )
-    from discovery import discover_seed_urls, discover_seed_urls_detailed
+    from discovery import (
+        close_discovery_client,
+        discover_seed_urls,
+        discover_seed_urls_detailed,
+    )
     from logging_utils import get_logger
     from middleware import configure_middleware, limiter
-    from parser import is_waf_or_empty_page, parse_page_content
+    from parser import is_waf_challenge_page, is_waf_or_empty_page, parse_page_content
     from robots import robots_manager
     from sitemap import discover_sitemap_urls
     from url_safety import normalize_public_http_url
+    from wiki_search import get_prefetched_page
     from synthesis import (
         MODE_DOMAINS,
         attach_synthesis_and_excerpts,
@@ -103,7 +114,15 @@ url_bloom = URLBloomFilter(
 _jit_semaphore = asyncio.Semaphore(max(1, settings.MAX_CONCURRENT_JIT_FETCHES))
 _seen_sitemap_domains: Set[str] = set()
 _waf_domain_cooldown: Dict[str, float] = {}
+_waf_domain_refusals: Dict[str, Set[str]] = {}
+_REFUSALS_BEFORE_FULL_COOLDOWN = 3
+_SHORT_COOLDOWN_SECONDS = 300.0
 _bg_worker_task: Optional[asyncio.Task] = None
+_background_tasks: Set[asyncio.Task] = set()
+
+# Live search stops waiting for slow sites this long after it has enough to answer from
+_ENOUGH_PAGES = 4
+_STRAGGLER_GRACE_SECONDS = 0.5
 
 
 def _get_active_waf_domains() -> Set[str]:
@@ -115,13 +134,73 @@ def _get_active_waf_domains() -> Set[str]:
     return set(_waf_domain_cooldown.keys())
 
 
-def _mark_waf_domain(domain: str) -> None:
+def _mark_waf_domain(domain: str, seconds: Optional[float] = None) -> None:
     """Temporarily avoid wasting live JIT slots on hard WAF-blocking domains."""
     if not domain or domain == "unknown":
         return
     if len(_waf_domain_cooldown) >= 2000:
         _waf_domain_cooldown.clear()
-    _waf_domain_cooldown[domain] = time.time() + settings.WAF_COOLDOWN_SECONDS
+    duration = settings.WAF_COOLDOWN_SECONDS if seconds is None else seconds
+    _waf_domain_cooldown[domain] = time.time() + duration
+
+
+def _note_blocked_fetch(domain: str, url: str, status: Optional[int], challenged: bool) -> None:
+    """Pause a site only on evidence that it blocks crawlers.
+
+    A missing page, a timeout or an empty page says nothing about the rest of the
+    site, so none of those may pause it. A refusal pauses it briefly, and refusals on
+    several different pages pause it for the full cooldown.
+    """
+    if challenged:
+        _mark_waf_domain(domain)
+        return
+    if status not in (401, 403, 429):
+        return
+    if len(_waf_domain_refusals) >= 2000:
+        _waf_domain_refusals.clear()
+    refused = _waf_domain_refusals.setdefault(domain, set())
+    refused.add(url)
+    if status != 429 and len(refused) >= _REFUSALS_BEFORE_FULL_COOLDOWN:
+        _waf_domain_refusals.pop(domain, None)
+        _mark_waf_domain(domain)
+    elif status == 429 or len(refused) > 1:
+        _mark_waf_domain(domain, _SHORT_COOLDOWN_SECONDS)
+
+
+async def wait_for_pages(tasks: List["asyncio.Task[Any]"], deadline_seconds: float) -> None:
+    """Wait for page tasks up to a deadline, without holding results for stragglers.
+
+    Once enough pages are readable, the remaining sites get only a short grace period.
+    Tasks that do not finish are cancelled.
+    """
+    pending: Set["asyncio.Task[Any]"] = set(tasks)
+    limit = time.monotonic() + deadline_seconds
+    shortened = False
+    try:
+        while pending:
+            remaining = limit - time.monotonic()
+            if remaining <= 0:
+                break
+            _, pending = await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not shortened:
+                readable = sum(
+                    1
+                    for task in tasks
+                    if task.done()
+                    and not task.cancelled()
+                    and task.exception() is None
+                    and task.result()
+                )
+                if readable >= _ENOUGH_PAGES:
+                    shortened = True
+                    limit = min(limit, time.monotonic() + _STRAGGLER_GRACE_SECONDS)
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
 
 class JITCrawlRequest(BaseModel):
@@ -134,6 +213,8 @@ class JITCrawlRequest(BaseModel):
 def _fire_and_log(coro: Coroutine[Any, Any, Any], task_name: str) -> asyncio.Task:
     """Schedule a background task and log any unhandled exception."""
     task = asyncio.create_task(coro)
+    _background_tasks.add(task)  # the event loop alone does not keep tasks alive
+    task.add_done_callback(_background_tasks.discard)
 
     def _on_done(done_task: asyncio.Task) -> None:
         try:
@@ -299,6 +380,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             await _bg_worker_task
         except asyncio.CancelledError:
             pass
+    await close_discovery_client()
     try:
         await turso_crawler_client.close()
     except Exception as exc:
@@ -479,21 +561,18 @@ async def _execute_unified_search(
                             query=clean_query,
                             fast_live=True,
                             include_full_text=True,
+                            defer_indexing=True,
                         )
                     )
                     for url in fetch_targets
                 ]
-                done, pending = await asyncio.wait(
-                    tasks, timeout=settings.LIVE_JIT_DEADLINE_SECONDS
-                )
-                for p in pending:
-                    p.cancel()
-                for t in done:
+                await wait_for_pages(tasks, settings.LIVE_JIT_DEADLINE_SECONDS)
+                for t in tasks:
                     try:
                         item = t.result()
                         if isinstance(item, dict) and item:
                             jit_hits.append(item)
-                    except Exception:
+                    except (Exception, asyncio.CancelledError):
                         continue
 
     seen_urls: Set[str] = set()
@@ -691,6 +770,7 @@ async def search_stream(
                             query=clean_query,
                             fast_live=True,
                             include_full_text=True,
+                            defer_indexing=True,
                         )
                         dur_ms = round((time.perf_counter() - t0) * 1000)
                         if doc:
@@ -700,7 +780,7 @@ async def search_stream(
                                 extract_query_focused_snippet(
                                     clean_query,
                                     doc.get("_full_text") or str(public_doc.get("snippet") or ""),
-                                    max_len=320,
+                                    max_len=480,
                                 )
                                 or str(public_doc.get("snippet") or "")[:320]
                             )
@@ -824,6 +904,75 @@ async def get_document(url_hash: int) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 # 2. CRAWLER CORE ENGINE
 # --------------------------------------------------------------------------
+_STORE_DELAY_SECONDS = 1.0
+_store_lock_by_loop: "weakref.WeakKeyDictionary[Any, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+async def _store_document(
+    canonical: str,
+    extracted: Dict[str, Any],
+    opic_score: float,
+    *,
+    after_response: bool = False,
+) -> bool:
+    """Save a readable page and queue its links. Return False for a near-duplicate.
+
+    With ``after_response`` pages are saved one at a time, after a short pause, so the
+    work does not compete with the search that is still being answered.
+    """
+    if after_response:
+        lock = _store_lock_by_loop.setdefault(asyncio.get_running_loop(), asyncio.Lock())
+        await asyncio.sleep(_STORE_DELAY_SECONDS)
+        async with lock:
+            return await _store_document(canonical, extracted, opic_score)
+
+    url_id = hash_url(canonical)
+    domain_host = extract_domain_host(canonical)
+    domain_id = hash_domain(domain_host)
+    simhash_val = await asyncio.to_thread(compute_simhash, extracted["text"])
+
+    # SimHash near-duplicate check against existing documents in same domain
+    if await turso_crawler_client.is_near_duplicate(
+        simhash_val=simhash_val,
+        domain_hash=domain_id,
+        threshold=settings.SIMHASH_HAMMING_THRESHOLD,
+        exclude_url_hash=url_id,
+    ):
+        logger.info("simhash_near_duplicate_skipped", url=canonical, domain=domain_host)
+        url_bloom.add(canonical)
+        return False
+
+    saved = await turso_crawler_client.insert_search_index(
+        url_hash=url_id,
+        domain_hash=domain_id,
+        canonical_url=canonical,
+        title=extracted["title"],
+        snippet=extracted["snippet"],
+        opic_authority=opic_score,
+        simhash=simhash_val,
+        compressed_text=compress_text(extracted["text"]),
+    )
+    if saved:
+        url_bloom.add(canonical)
+
+    # Filter outbound links with Bloom filter and enqueue via single batch call
+    queue_payload = [
+        {
+            "url_hash": hash_url(link["url"]),
+            "domain_hash": hash_domain(extract_domain_host(link["url"])),
+            "url": link["url"],
+            "priority": 0.5,
+        }
+        for link in (extracted.get("links") or [])[:25]
+        if not url_bloom.might_contain(link["url"])
+    ]
+    if queue_payload:
+        _fire_and_log(
+            turso_crawler_client.enqueue_frontier_urls(queue_payload), "enqueue_frontier_urls"
+        )
+    return True
+
+
 async def fetch_and_index_document(
     session: AsyncSession,
     url: str,
@@ -832,16 +981,24 @@ async def fetch_and_index_document(
     query: Optional[str] = None,
     fast_live: bool = False,
     include_full_text: bool = False,
+    defer_indexing: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Fetch URL with TLS impersonation, retry, dedup, parse, and index."""
-    try:
-        canonical = await normalize_public_http_url(canonicalize_url(url) or url)
-    except ValueError as exc:
-        logger.info("unsafe_or_invalid_url_skipped", url=url, reason=str(exc))
-        return None
+    """Fetch URL with TLS impersonation, retry, dedup, parse, and index.
+
+    With ``defer_indexing`` the page is returned as soon as it is readable and saved
+    afterwards. Live search uses it so that nobody waits for database writes.
+    """
+    canonical = canonicalize_url(url) or url
+    prefetched = get_prefetched_page(canonical) if defer_indexing else None
+    if prefetched is None:
+        try:
+            canonical = await normalize_public_http_url(canonical)
+        except ValueError as exc:
+            logger.info("unsafe_or_invalid_url_skipped", url=url, reason=str(exc))
+            return None
     domain_host = extract_domain_host(canonical)
     try:
-        if fast_live and domain_host in _get_active_waf_domains():
+        if prefetched is None and fast_live and domain_host in _get_active_waf_domains():
             logger.debug("waf_cooldown_skipped", url=canonical, domain=domain_host)
             return None
 
@@ -849,13 +1006,22 @@ async def fetch_and_index_document(
             logger.debug("bloom_skip_known_url", url=canonical)
             return None
 
-        if check_robots:
+        if check_robots and prefetched is None:
             is_allowed = await robots_manager.is_allowed(canonical)
             if not is_allowed:
                 logger.info("robots_disallowed", url=canonical)
                 return None
 
-        extracted = None
+        extracted: Optional[Dict[str, Any]] = None
+        if prefetched is not None:
+            extracted = {
+                "title": prefetched["title"],
+                "snippet": prefetched["text"][:1200],
+                "text": prefetched["text"],
+                "links": [],
+            }
+        status: Optional[int] = None
+        challenged = False
         req_timeout = (
             settings.LIVE_FETCH_TIMEOUT_SECONDS
             if fast_live
@@ -868,58 +1034,70 @@ async def fetch_and_index_document(
             settings.LIVE_RENDER_TIMEOUT_SECONDS if fast_live else 8.0
         )
 
-        async with _jit_semaphore:
-            response = await fetch_with_retry(
-                session, canonical, max_retries=req_retries, base_timeout=req_timeout
-            )
-            if response is not None and response.status_code == 200:
-                content_type = response.headers.get("content-type", "")
-                if "text/html" in content_type or "application/xhtml" in content_type:
-                    parsed = parse_page_content(response.text, canonical)
-                    if not parsed.get("is_spa_empty") and not parsed.get("is_waf_blocked"):
-                        extracted = parsed
-
-            # Stage 3 Escalation: Headless Playwright Renderer for dynamic SPAs / WAF challenges
-            if (
-                not extracted
-                and settings.RENDERER_SERVICE_URL
-                and settings.INTERNAL_API_KEY
-            ):
-                try:
-                    async with httpx.AsyncClient(timeout=rend_timeout) as client:
-                        rend_resp = await client.post(
-                            f"{settings.RENDERER_SERVICE_URL.rstrip('/')}/render",
-                            json={"url": canonical},
-                            headers={
-                                "Authorization": f"Bearer {settings.INTERNAL_API_KEY}"
-                            },
+        if extracted is None:
+            async with _jit_semaphore:
+                response = await fetch_with_retry(
+                    session, canonical, max_retries=req_retries, base_timeout=req_timeout
+                )
+                if response is not None:
+                    status = response.status_code
+                    content_type = response.headers.get("content-type", "")
+                    is_html = "text/html" in content_type or "application/xhtml" in content_type
+                    if is_html and status in (200, 403, 429, 503):
+                        parsed = parse_page_content(response.text, canonical)
+                        challenged = is_waf_challenge_page(
+                            parsed.get("title", ""), parsed.get("text", "")
                         )
-                        if rend_resp.status_code == 200:
-                            rendered = rend_resp.json()
-                            if rendered.get("text"):
-                                extracted = {
-                                    "title": rendered.get("title", canonical),
-                                    "snippet": rendered.get("snippet", ""),
-                                    "text": rendered.get("text", ""),
-                                    "links": rendered.get("links", []),
-                                }
-                        elif rend_resp.status_code == 422:
-                            _mark_waf_domain(domain_host)
-                except Exception as exc:
-                    logger.warning(
-                        "renderer_escalation_failed",
-                        url=canonical,
-                        error=str(exc),
-                    )
+                        if (
+                            status == 200
+                            and not parsed.get("is_spa_empty")
+                            and not parsed.get("is_waf_blocked")
+                        ):
+                            extracted = parsed
+
+                # Stage 3 Escalation: Headless Playwright Renderer for dynamic SPAs / WAF challenges
+                if (
+                    not extracted
+                    and settings.RENDERER_SERVICE_URL
+                    and settings.INTERNAL_API_KEY
+                ):
+                    try:
+                        async with httpx.AsyncClient(timeout=rend_timeout) as client:
+                            rend_resp = await client.post(
+                                f"{settings.RENDERER_SERVICE_URL.rstrip('/')}/render",
+                                json={"url": canonical},
+                                headers={
+                                    "Authorization": f"Bearer {settings.INTERNAL_API_KEY}"
+                                },
+                            )
+                            if rend_resp.status_code == 200:
+                                rendered = rend_resp.json()
+                                if rendered.get("text"):
+                                    extracted = {
+                                        "title": rendered.get("title", canonical),
+                                        "snippet": rendered.get("snippet", ""),
+                                        "text": rendered.get("text", ""),
+                                        "links": rendered.get("links", []),
+                                    }
+                            elif rend_resp.status_code == 422:
+                                # The renderer reports blocked and empty pages the same way
+                                status = 403
+                    except Exception as exc:
+                        logger.warning(
+                            "renderer_escalation_failed",
+                            url=canonical,
+                            error=str(exc),
+                        )
 
         if (
             not extracted
             or not extracted.get("text")
             or is_waf_or_empty_page(extracted.get("title", ""), extracted.get("text", ""))
         ):
-            _mark_waf_domain(domain_host)
-            logger.info("waf_or_empty_skipped", url=canonical)
+            _note_blocked_fetch(domain_host, canonical, status, challenged)
+            logger.info("waf_or_empty_skipped", url=canonical, status=status)
             return None
+        _waf_domain_refusals.pop(domain_host, None)
 
         relevance_boost = 0.0
         if query:
@@ -935,59 +1113,14 @@ async def fetch_and_index_document(
                 return None
 
         url_id = hash_url(canonical)
-        domain_host = extract_domain_host(canonical)
-        domain_id = hash_domain(domain_host)
-        simhash_val = compute_simhash(extracted["text"])
-
-        # SimHash near-duplicate check against existing documents in same domain
-        if await turso_crawler_client.is_near_duplicate(
-            simhash_val=simhash_val,
-            domain_hash=domain_id,
-            threshold=settings.SIMHASH_HAMMING_THRESHOLD,
-            exclude_url_hash=url_id,
-        ):
-            logger.info("simhash_near_duplicate_skipped", url=canonical, domain=domain_host)
-            url_bloom.add(canonical)
-            return None
-
         opic_score = compute_opic_authority(canonical, extracted)
-        compressed = compress_text(extracted["text"])
-
-        saved = await turso_crawler_client.insert_search_index(
-            url_hash=url_id,
-            domain_hash=domain_id,
-            canonical_url=canonical,
-            title=extracted["title"],
-            snippet=extracted["snippet"],
-            opic_authority=opic_score,
-            simhash=simhash_val,
-            compressed_text=compressed,
-        )
-
-        if saved:
-            url_bloom.add(canonical)
-
-        # Filter outbound links with Bloom filter and enqueue via single batch call
-        outbound_links = extracted.get("links") or []
-        if outbound_links:
-            queue_payload = []
-            for item in outbound_links[:25]:
-                out_url = item["url"]
-                if url_bloom.might_contain(out_url):
-                    continue
-                queue_payload.append(
-                    {
-                        "url_hash": hash_url(out_url),
-                        "domain_hash": hash_domain(extract_domain_host(out_url)),
-                        "url": out_url,
-                        "priority": 0.5,
-                    }
-                )
-            if queue_payload:
-                _fire_and_log(
-                    turso_crawler_client.enqueue_frontier_urls(queue_payload),
-                    "enqueue_frontier_urls",
-                )
+        if defer_indexing:
+            _fire_and_log(
+                _store_document(canonical, extracted, opic_score, after_response=True),
+                "store_document",
+            )
+        elif not await _store_document(canonical, extracted, opic_score):
+            return None
 
         out_doc: Dict[str, Any] = {
             "url_hash": str(url_id),

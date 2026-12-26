@@ -52,7 +52,7 @@ flowchart LR
 
 ## 3. End-to-End Search & Streaming Data Flow
 
-Neutron uses a **Cache-First + Just-In-Time (JIT) Live Crawl** cascade controlled by `JIT_CACHE_THRESHOLD` (`5`) and `LIVE_JIT_DEADLINE_SECONDS` (`4.8s`):
+Neutron checks its stored index and searches the live web **at the same time**. The live search is dropped only when the index returns at least `JIT_CACHE_THRESHOLD` (`5`) pages and an answer graded `High`:
 
 ```mermaid
 sequenceDiagram
@@ -65,25 +65,27 @@ sequenceDiagram
     User->>GW: GET /search/stream?q=...&mode=all[&refresh=true]
     Note over GW: Assign/forward X-Request-Id<br/>Check _TTLCache unless refresh=true
     GW-->>SS: async RecordHotTopic(query)
+    par Index and live search start together
     GW->>SS: QueryIndex(query, limit=10, mode)
+    and
+    GW->>CS: Server-Stream StreamCrawl(query, max_pages=8, force_refresh)
+    end
     SS->>DB: FTS5 MATCH (AND across variant groups)
     DB-->>SS: Ranked metadata + Zstd payloads
     SS->>SS: filter_hits_by_mode + sort_hits_by_relevance<br/>Synthesize (Gemini -> Extractive fallback)
     SS-->>GW: QueryIndexResponse (results, answer, mode, duration_ms)
     GW-->>User: SSE event: cached_results
 
-    alt refresh=true OR cached_results < JIT_CACHE_THRESHOLD (5)
+    alt refresh=true OR the index does not match the question well
         GW-->>User: SSE event: discovery_start + status
-        GW->>CS: Server-Stream StreamCrawl(query, max_pages=8, skip_urls, force_refresh)
-        CS->>CS: Parallel discovery (DDG, Wikipedia, HN, arXiv, GitHub, Reddit)
+        CS->>CS: Parallel discovery (DDG, Wikipedia, HN, arXiv, GitHub, Reddit) within one deadline
         loop For each discovery adapter as completed
             CS-->>GW: CrawlStreamEvent (discovery_result)
             GW-->>User: SSE event: discovery_result
         end
-        loop Parallel fetches bounded by LIVE_JIT_DEADLINE_SECONDS (4.8s)
+        loop Pages in hand first, then parallel fetches without waiting for stragglers
             CS-->>GW: CrawlStreamEvent (crawl_start)
             GW-->>User: SSE event: crawl_start
-            CS->>DB: Upsert new page into search_index + page_payloads
             CS-->>GW: CrawlStreamEvent (crawl_success / crawl_blocked / crawl_error)
             GW-->>User: SSE event: crawl_success + live_result
         end
@@ -91,6 +93,7 @@ sequenceDiagram
         SS-->>GW: SynthesizeAnswerResponse (answer + mode)
         GW-->>User: SSE event: answer
     end
+    CS->>DB: After answering, save new pages one at a time
 
     GW-->>GW: Store final payload in _TTLCache (300s)
     GW-->>User: SSE event: done (timings, request_id, cache_hit)
@@ -114,20 +117,34 @@ For non-streaming API clients (`GET /search` and `GET /api/research`), `Gateway`
 - Vertical domain filtering (`filter_hits_by_mode`) narrows results when `mode` is `encyclopedia`, `papers`, `code`, or `discussions`.
 
 ### 4.3 Grounded Answer Synthesis ([synthesis.py](../spaces/crawler/synthesis.py))
-`attach_synthesis_and_excerpts` hydrates up to `SYNTHESIS_MAX_SOURCES` (`5`) missing `page_payloads` via Zstd decompression and rewrites query-focused 320-character excerpts (`extract_query_focused_snippet`):
-1. **Gemini Grounded Mode (`mode = "gemini_grounded"`)**: When `GEMINI_API_KEY` is configured on `neutron-search`, `synthesize_with_gemini` posts the top 5 sanitized source excerpts (`<= 1,200` chars each) to `generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent` with a `4.5s` timeout, asking for 2–4 plain factual sentences with inline `[1]..[N]` citations. Markdown formatting and preambles are stripped (`_clean_gemini_summary`).
-2. **Extractive Fallback (`mode = "extractive_grounded"`)**: If `GEMINI_API_KEY` is empty, Gemini returns non-200/short text, or times out, `synthesize_grounded_answer` selects top non-boilerplate, query-relevant declarative sentences across the hydrated documents with clickable `[1]..[N]` citations.
+**Passage ranking ([passages.py](../spaces/crawler/passages.py))** decides what the user sees. `rank_passages` splits the full text of every candidate page into excerpts of up to 480 characters and scores them together, in plain Python and without a model:
+
+- BM25 over the question's words, matching word forms, accents, British and American spellings, and a few equivalent words (`born` / `birth`).
+- How much of the question the excerpt and its page title cover together. This is the strongest signal.
+- Section headings and table headers count as context, so a table row such as `1993 | Leon Mestel` still matches a question about the medal.
+- A bonus when the excerpt holds the kind of value asked for (a person, a date, a year, a number), larger when it stands next to the word asked about.
+- A bonus for the opening of the main article on short questions, which usually ask for basic facts, and a penalty for reference lists.
+
+`attach_synthesis_and_excerpts` loads stored text for up to 10 results, ranks passages across all of them, orders results by their best passage, and returns that passage as the snippet and the best three as `highlights`. Confidence comes from how much of the question the best passage covers, set from how often such answers were right on 200 benchmark questions (`High` from 80% coverage). Below 40% coverage no answer is written, because none of those was right.
+
+The answer is written in one of two ways:
+1. **Gemini Grounded Mode (`mode = "gemini_grounded"`)**: When `GEMINI_API_KEY` is configured on `neutron-search`, `synthesize_with_gemini` posts the best passages of the top 5 sources (`<= 1,400` chars each) to `generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent` with a `4.5s` timeout, asking for 2–4 plain factual sentences with inline `[1]..[N]` citations. Markdown formatting and preambles are stripped (`_clean_gemini_summary`).
+2. **Extractive Fallback (`mode = "extractive_grounded"`)**: If `GEMINI_API_KEY` is empty, Gemini returns non-200/short text, or times out, `synthesize_grounded_answer` quotes the most relevant sentence from each of the three best passages with clickable `[1]..[N]` citations.
 
 ---
 
 ## 5. Discovery, Crawling & Deduplication ([services/crawler/](../services/crawler/app.py), [spaces/crawler/](../spaces/crawler/discovery.py))
 
-1. **Parallel Discovery (`discover_seed_urls_detailed`)**: Queries active vertical adapters concurrently (`duckduckgo`, `wikipedia`, `hackernews`, `arxiv`, `github`, `reddit`, plus optional `brave` if `BRAVE_SEARCH_API_KEY` is set) using `httpx.AsyncClient` and filters by active 24h WAF cooldown domains (`_get_active_waf_domains`).
-2. **Domain Diversity Scheduling**: Canonicalizes URLs (`canonicalize_url`), drops binary/asset extensions (`IGNORED_EXTENSIONS`), and selects `max_urls` with a first pass capping 1 URL per domain (backfilling multi-article hubs such as `en.wikipedia.org`, `arxiv.org`, `github.com`, and `stackoverflow.com` only if slots remain).
+1. **Parallel Discovery (`discover_seed_urls_detailed`)**: Queries active vertical adapters concurrently (`duckduckgo`, `wikipedia`, `hackernews`, `arxiv`, `github`, `reddit`, plus optional `brave` if `BRAVE_SEARCH_API_KEY` is set) over one shared `httpx.AsyncClient`, and skips sites that are paused for blocking the crawler (`_get_active_waf_domains`).
+   - Slow sources are dropped after `DISCOVERY_DEADLINE_SECONDS` (`2.5s`) once another source has found something, or after `DISCOVERY_MAX_SECONDS` (`6s`) if none has. A source that keeps returning nothing is paused for `BLOCKED_SOURCE_PAUSE_SECONDS` (`600s`).
+   - Factual questions use only general sources, and finish `DISCOVERY_GRACE_SECONDS` (`0.25s`) after an article in hand covers the question.
+   - **Wikipedia ([wiki_search.py](../spaces/crawler/wiki_search.py))** is searched with two phrasings at once: the names in the question, and any of its words. Article text arrives with the results, so those pages are never downloaded. This relies on `prop=cirrusdoc`, which Wikimedia marks as internal; if it stops returning text, the crawler downloads the pages instead. Requests stay under Wikimedia's limit of 200 a minute.
+2. **Domain Diversity Scheduling**: Canonicalizes URLs (`canonicalize_url`), drops binary/asset extensions (`IGNORED_EXTENSIONS`), returns articles already in hand first, and selects up to `max_urls` further pages with a first pass capping 1 URL per domain (backfilling multi-article hubs such as `en.wikipedia.org`, `arxiv.org`, `github.com`, and `stackoverflow.com` only if slots remain).
 3. **Polite Chrome-Impersonated Fetch (`fetch_and_index_document`)**:
    - Checks `robots_manager.is_allowed(url)` (`NeutronSearchEngine/3.0`).
-   - Fetches via `curl_cffi.requests.AsyncSession(impersonate="chrome124")` with bounded concurrency (`MAX_CONCURRENT_JIT_FETCHES=12`) under `LIVE_JIT_DEADLINE_SECONDS=4.8s`.
-   - Parses with `selectolax` Lexbor (`parse_page_content`), extracting clean Markdown (`#` headings, lists, blockquotes, preformatted code), JSON-LD author/date metadata, and SSR fallback (`__NEXT_DATA__` / JSON-LD). Rejects WAF interstitials and empty SPA shells (`is_waf_or_empty_page`).
+   - Fetches via `curl_cffi.requests.AsyncSession(impersonate="chrome124")` with bounded concurrency (`MAX_CONCURRENT_JIT_FETCHES=12`) under `LIVE_JIT_DEADLINE_SECONDS`. Once four pages are readable, slower sites get only another `0.5s` (`wait_for_pages`).
+   - Parses with `selectolax` Lexbor (`parse_page_content`), extracting clean Markdown (`#` headings, lists, table rows, blockquotes, preformatted code), JSON-LD author/date metadata, and SSR fallback (`__NEXT_DATA__` / JSON-LD). Rejects WAF interstitials and empty SPA shells (`is_waf_or_empty_page`).
+   - Pauses a site for 24 hours only on an anti-bot page or refusals on three different pages (two pause it for five minutes). A missing, empty or slow page never pauses the site.
 4. **Deduplication & Storage**:
    - `URLBloomFilter` (`mmh3` + `bitarray`, capacity `1,000,000`) warmed from Turso `search_index` on `neutron-crawler` startup.
    - `compute_simhash` (64-bit unigram + 2-gram shingle SimHash) checked for near-duplicates before writing `search_index` + Zstd-compressed `page_payloads` in an atomic Turso batch transaction.

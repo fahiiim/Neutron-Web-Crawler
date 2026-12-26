@@ -56,6 +56,14 @@ class CrawlerSettings(BaseSettings):
     LIVE_JIT_DEADLINE_SECONDS: float = 4.8
     LIVE_RENDER_TIMEOUT_SECONDS: float = 4.5
     WAF_COOLDOWN_SECONDS: int = 86400
+
+    # Live search time limits. Slow sources are dropped at the deadline once another source
+    # has found something; until then the search keeps waiting, up to the maximum.
+    DISCOVERY_DEADLINE_SECONDS: float = 2.5
+    DISCOVERY_MAX_SECONDS: float = 6.0
+    DISCOVERY_GRACE_SECONDS: float = 0.25
+    WEB_SEARCH_TIMEOUT_SECONDS: float = 1.8
+    BLOCKED_SOURCE_PAUSE_SECONDS: float = 600.0
     SYNTHESIS_MAX_SOURCES: int = 5
     SIMHASH_HAMMING_THRESHOLD: int = 3
     FRESHNESS_TTL_DAYS: int = 7

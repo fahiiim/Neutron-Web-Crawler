@@ -98,6 +98,8 @@ class SearchServiceSettings(ServiceBaseSettings):
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-2.5-flash"
     GEMINI_TIMEOUT_SECONDS: float = 4.5
+    # With fewer stored results a live search follows, so a written answer would be wasted
+    GEMINI_MIN_RESULTS: int = 5
 
 
 class CrawlerServiceSettings(ServiceBaseSettings):

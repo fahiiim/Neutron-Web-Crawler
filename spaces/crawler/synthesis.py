@@ -1,25 +1,48 @@
 """Query-focused excerpt extraction and extractive grounded answer synthesis."""
 
 import re
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 
 try:
     from .db_turso import (
         _term_matches_text,
-        normalize_search_query,
         sanitize_fts_terms,
         score_document_relevance,
     )
     from .dedup import extract_domain_host
+    from .passages import (
+        Passage,
+        best_coverage,
+        group_by_document,
+        pick_sentence,
+        rank_passages,
+        share_of_question_covered,
+    )
 except ImportError:
     from db_turso import (
         _term_matches_text,
-        normalize_search_query,
         sanitize_fts_terms,
         score_document_relevance,
     )
     from dedup import extract_domain_host
+    from passages import (
+        Passage,
+        best_coverage,
+        group_by_document,
+        pick_sentence,
+        rank_passages,
+        share_of_question_covered,
+    )
+
+_EXCERPT_CHARS = 480
+_PASSAGES_PER_RESULT = 3
+_MIN_ANSWER_COVERAGE = 0.4
+
+# How often the written answer was right on 200 benchmark questions, by how much of the
+# question its best passage covered. Below the last step it was never right.
+_CONFIDENCE_BY_COVERAGE = ((0.9, "High", 0.78), (0.8, "High", 0.74), (0.4, "Moderate", 0.46))
+_GEMINI_CHARS_PER_SOURCE = 1400
 
 _PROTECT_WORDS_RE = re.compile(
     r"\b(?:Dr|Mr|Mrs|Ms|Prof|Sr|Jr|St|vs|etc|Fig|No|al|e\.g|i\.e|U\.S)\.",
@@ -119,50 +142,45 @@ def _token_jaccard(a: str, b: str) -> float:
     return len(sa & sb) / len(sa | sb)
 
 
+def _document_text(doc: Dict[str, Any]) -> str:
+    """Return the fullest text available for a search result."""
+    for field in ("full_text", "_full_text", "raw_snippet", "snippet"):
+        text = str(doc.get(field) or "")
+        if text.strip():
+            return text
+    return ""
+
+
+def _fit_excerpt(query: str, text: str, max_len: int) -> str:
+    """Shorten an excerpt to the run of sentences that covers most of the question."""
+    if len(text) <= max_len:
+        return text
+    sentences = _clean_sentences(text) or [text]
+    best_run, best_share = "", -1.0
+    for start in range(len(sentences)):
+        run = sentences[start]
+        for sentence in sentences[start + 1 :]:
+            if len(run) + len(sentence) + 1 > max_len:
+                break
+            run = f"{run} {sentence}"
+        share = share_of_question_covered(query, run)
+        if share > best_share:
+            best_run, best_share = run, share
+    if len(best_run) > max_len:
+        best_run = best_run[: max_len - 3].rsplit(" ", 1)[0] + "..."
+    return best_run
+
+
 def extract_query_focused_snippet(query: str, text: str, max_len: int = 320) -> str:
-    """Return a concise excerpt centered on the highest query-matching sentences."""
+    """Return the excerpt of a page that best matches the question."""
     clean_full = _sanitize_prose(" ".join((text or "").split()))
-    if not clean_full:
-        return ""
     if len(clean_full) <= max_len:
         return clean_full
-
-    terms = sanitize_fts_terms(query)
-    if not terms:
-        return clean_full[:max_len].rsplit(" ", 1)[0] + "..."
-
-    sentences = [s for s in _clean_sentences(text) if len(s) >= 25]
-    if not sentences:
-        return clean_full[:max_len].rsplit(" ", 1)[0] + "..."
-
-    best_idx = 0
-    best_score = -1.0
-    for idx, sent in enumerate(sentences[:30]):
-        low = sent.lower()
-        hits = sum(1 for t in terms if _term_matches_text(t, low))
-        if hits == 0:
-            continue
-        # Favor multiple distinct terms + mild lead bias
-        score = hits * 10.0 - idx * 0.25
-        if score > best_score:
-            best_score = score
-            best_idx = idx
-
-    if best_score <= 0:
-        return clean_full[:max_len].rsplit(" ", 1)[0] + "..."
-
-    excerpt_parts: List[str] = []
-    total_len = 0
-    for s in sentences[best_idx : best_idx + 3]:
-        if total_len + len(s) + 1 > max_len and excerpt_parts:
-            break
-        excerpt_parts.append(s)
-        total_len += len(s) + 1
-
-    excerpt = " ".join(excerpt_parts).strip()
-    if len(excerpt) > max_len:
-        excerpt = excerpt[: max_len - 3].rsplit(" ", 1)[0] + "..."
-    return excerpt
+    ranked = rank_passages(query, [{"text": text}], limit=1)
+    excerpt = _sanitize_prose(ranked[0].text) if ranked else ""
+    if excerpt:
+        return _fit_excerpt(query, excerpt, max_len)
+    return clean_full[:max_len].rsplit(" ", 1)[0] + "..."
 
 
 def extract_query_highlights(
@@ -171,65 +189,18 @@ def extract_query_highlights(
     num_highlights: int = 2,
     max_chars_per_highlight: int = 250,
 ) -> List[str]:
-    """Extract salient query-conditioned sentences directly answering the query."""
-    clean_full = _sanitize_prose(" ".join((text or "").split()))
-    if not clean_full:
-        return []
-
-    terms = sanitize_fts_terms(query)
-    sentences = [s for s in _clean_sentences(text) if len(s) >= 25]
-    if not sentences:
-        if len(clean_full) > 30:
-            trimmed = (
-                clean_full
-                if len(clean_full) <= max_chars_per_highlight
-                else clean_full[:max_chars_per_highlight].rsplit(" ", 1)[0] + "..."
-            )
-            return [trimmed]
-        return []
-
-    if not terms:
-        return [
-            s if len(s) <= max_chars_per_highlight else s[:max_chars_per_highlight].rsplit(" ", 1)[0] + "..."
-            for s in sentences[:num_highlights]
-        ]
-
-    scored: List[Tuple[float, int, str]] = []
-    for idx, sent in enumerate(sentences[:40]):
-        low = sent.lower()
-        words = re.findall(r"[a-z0-9]+", low)
-        if not words:
-            continue
-        term_matches = sum(1 for t in terms if _term_matches_text(t, low))
-        if term_matches == 0:
-            continue
-
-        density = term_matches / max(1, len(words))
-        pos_weight = 1.0 / (1.0 + (idx * 0.05))
-        score = (term_matches * 3.0) + (density * 10.0) + pos_weight
-        scored.append((score, idx, sent))
-
-    if not scored:
-        return [
-            s if len(s) <= max_chars_per_highlight else s[:max_chars_per_highlight].rsplit(" ", 1)[0] + "..."
-            for s in sentences[:num_highlights]
-        ]
-
-    scored.sort(key=lambda x: x[0], reverse=True)
-    selected: List[str] = []
-    for _, _, candidate in scored:
-        if len(selected) >= num_highlights:
-            break
-        if any(_token_jaccard(candidate, existing) > 0.6 for existing in selected):
-            continue
-        trimmed = (
-            candidate
-            if len(candidate) <= max_chars_per_highlight
-            else candidate[:max_chars_per_highlight].rsplit(" ", 1)[0] + "..."
-        )
-        selected.append(trimmed)
-
-    return selected or [sentences[0][:max_chars_per_highlight]]
+    """Extract the separate excerpts of a page that best match the question."""
+    ranked = rank_passages(query, [{"text": text}], limit=num_highlights * 6)
+    best = group_by_document(ranked, per_document=num_highlights).get(0, [])
+    highlights = [
+        _fit_excerpt(query, _sanitize_prose(passage.text), max_chars_per_highlight)
+        for passage in best
+    ]
+    highlights = [highlight for highlight in highlights if highlight]
+    if highlights:
+        return highlights
+    opening = _sanitize_prose(" ".join((text or "").split()))
+    return [_fit_excerpt(query, opening, max_chars_per_highlight)] if len(opening) > 30 else []
 
 
 def calculate_evaluation_metrics(
@@ -326,108 +297,105 @@ def calculate_evaluation_metrics(
     }
 
 
-def synthesize_grounded_answer(
+def _grade_by_coverage(evaluation: Dict[str, Any], coverage: float) -> Dict[str, Any]:
+    """Replace the word-overlap confidence with one measured against real answers."""
+    for minimum, grade, confidence in _CONFIDENCE_BY_COVERAGE:
+        if coverage >= minimum:
+            break
+    else:
+        grade, confidence = "Low", 0.1
+    percent = round(confidence * 100)
+    return {
+        **evaluation,
+        "confidence_score": confidence,
+        "confidence_percent": percent,
+        "relevance_grade": grade,
+        "evaluation_summary": (
+            f"{grade} Confidence ({percent}%) · "
+            f"best passage covers {round(coverage * 100)}% of the question"
+        ),
+    }
+
+
+def _best_sentence(query: str, title: str, passage: str) -> str:
+    """Pick the sentence of a passage most likely to state the answer."""
+    sentences = [
+        sentence
+        for sentence in _clean_sentences(passage)
+        if len(sentence) >= 12
+        and not any(phrase in sentence.lower() for phrase in _BOILERPLATE_PHRASES)
+    ]
+    return pick_sentence(query, title, sentences)
+
+
+def _compose_answer(
     query: str,
-    docs: List[Dict[str, Any]],
-    max_sentences: int = 4,
+    docs: Sequence[Dict[str, Any]],
+    passages: Sequence[Passage],
+    max_sentences: int,
 ) -> Optional[Dict[str, Any]]:
-    """Synthesize a cited extractive answer with evaluation metrics and strict grounding."""
-    terms = sanitize_fts_terms(query)
-    if not terms or not docs:
-        return None
-
-    normalized_phrase = normalize_search_query(query).lower()
-    core_terms = [t for t in terms if len(t) >= 3] or terms
-    min_core_matches = max(1, min(2, len(core_terms))) if len(core_terms) >= 2 else 1
-
-    candidates: List[Tuple[float, str, Dict[str, Any]]] = []
-
-    for doc_idx, doc in enumerate(docs[:5]):
-        if not str(doc.get("url") or "").strip():
-            continue
-        raw_body = str(doc.get("full_text") or doc.get("raw_snippet") or doc.get("snippet") or "")
-        sentences = _clean_sentences(raw_body)
-
-        for sent_idx, sent in enumerate(sentences[:25]):
-            if len(sent) < 30 or len(sent) > 320:
-                continue
-            low = sent.lower()
-            if any(bp in low for bp in _BOILERPLATE_PHRASES):
-                continue
-
-            core_matched = sum(1 for t in core_terms if _term_matches_text(t, low))
-            if core_matched < min_core_matches and normalized_phrase not in low:
-                continue
-
-            matched = sum(1 for t in terms if _term_matches_text(t, low))
-            coverage = matched / len(terms)
-            score = coverage * 25.0 + core_matched * 5.0
-            if len(normalized_phrase) >= 4 and normalized_phrase in low:
-                score += 10.0
-            if _DEFINITION_CUE_RE.search(sent):
-                score += 3.0
-            score += max(0.0, 2.5 - doc_idx * 0.5)
-            score += max(0.0, 1.5 - sent_idx * 0.2)
-
-            candidates.append((score, sent, doc))
-
-    if not candidates:
-        return None
-
-    candidates.sort(key=lambda item: item[0], reverse=True)
-
-    selected: List[Tuple[str, Dict[str, Any]]] = []
-    for _, sent, doc in candidates:
-        if any(_token_jaccard(sent, prev_s) >= 0.55 for prev_s, _ in selected):
-            continue
-        selected.append((sent, doc))
+    """Quote the most relevant sentence from each leading passage, with citations."""
+    selected: List[Tuple[str, Passage]] = []
+    for passage in passages:
         if len(selected) >= max_sentences:
             break
-
+        if passage.coverage < _MIN_ANSWER_COVERAGE or not docs[passage.doc_index].get("url"):
+            continue
+        title = str(docs[passage.doc_index].get("title") or "")
+        sentence = _best_sentence(query, title, passage.text)
+        if sentence and not any(_token_jaccard(sentence, other) >= 0.55 for other, _ in selected):
+            selected.append((sentence, passage))
     if not selected:
         return None
 
-    citation_map: Dict[str, int] = {}
     citations: List[Dict[str, Any]] = []
-    summary_parts: List[str] = []
-
-    for sent, doc in selected:
+    numbers: Dict[str, int] = {}
+    parts: List[str] = []
+    evidence: List[Dict[str, Any]] = []
+    for sentence, passage in selected:
+        doc = docs[passage.doc_index]
         url = str(doc.get("url") or "")
-        if url not in citation_map:
-            idx = len(citations) + 1
-            citation_map[url] = idx
+        if url not in numbers:
+            numbers[url] = len(citations) + 1
             host = urllib.parse.urlsplit(url).netloc.lower()
             domain = host[4:] if host.startswith("www.") else (host or "web")
             citations.append(
                 {
-                    "index": idx,
+                    "index": numbers[url],
                     "title": str(doc.get("title") or domain),
                     "url": url,
                     "url_hash": str(doc.get("url_hash") or ""),
                     "domain": domain,
                 }
             )
-        cite_num = citation_map[url]
-        summary_parts.append(f"{sent.rstrip()} [{cite_num}]")
+        parts.append(f"{sentence.rstrip()} [{numbers[url]}]")
+        evidence.append({"full_text": f"{doc.get('title') or ''}. {passage.text}"})
 
-    summary_text = " ".join(summary_parts)
-    eval_metrics = calculate_evaluation_metrics(
-        query,
-        [d for _, d in selected],
-        answer_text=summary_text,
-        citations=citations,
+    summary = " ".join(parts)
+    evaluation = calculate_evaluation_metrics(
+        query, evidence, answer_text=summary, citations=citations
     )
-
-    # Reject low-confidence or hallucinated answer
-    if eval_metrics["confidence_score"] < 0.35 or eval_metrics["query_coverage"] < 0.35:
+    if evaluation["confidence_score"] < 0.35 or evaluation["query_coverage"] < 0.35:
         return None
-
     return {
-        "summary": summary_text,
+        "summary": summary,
         "citations": citations,
         "mode": "extractive_grounded",
-        "evaluation": eval_metrics,
+        "evaluation": evaluation,
     }
+
+
+def synthesize_grounded_answer(
+    query: str,
+    docs: List[Dict[str, Any]],
+    max_sentences: int = 3,
+) -> Optional[Dict[str, Any]]:
+    """Synthesize a cited extractive answer with evaluation metrics and strict grounding."""
+    sources = [doc for doc in docs if str(doc.get("url") or "").strip()]
+    passages = rank_passages(
+        query, [{"title": doc.get("title"), "text": _document_text(doc)} for doc in sources]
+    )
+    return _compose_answer(query, sources, passages, max_sentences)
 
 
 MODE_DOMAINS: Dict[str, Tuple[str, ...]] = {
@@ -497,19 +465,22 @@ async def synthesize_with_gemini(
     if not clean_key or not query.strip() or not synthesis_inputs:
         return None
 
+    texts = [_document_text(doc) for doc in synthesis_inputs]
+    passages = rank_passages(
+        query,
+        [{"title": doc.get("title"), "text": text} for doc, text in zip(synthesis_inputs, texts)],
+    )
+    relevant = group_by_document(passages, per_document=4)
+    order = list(relevant) + [i for i in range(len(synthesis_inputs)) if i not in relevant]
+
     source_rows: List[Dict[str, Any]] = []
     context_blocks: List[str] = []
-    for doc in synthesis_inputs[:5]:
+    for index in order[:5]:
+        doc = synthesis_inputs[index]
         url = str(doc.get("url") or "").strip()
         title = str(doc.get("title") or "").strip()
-        body = str(
-            doc.get("full_text")
-            or doc.get("_full_text")
-            or doc.get("raw_snippet")
-            or doc.get("snippet")
-            or ""
-        ).strip()
-        excerpt = _sanitize_prose(body)[:1200]
+        body = "\n".join(passage.text for passage in relevant.get(index, [])) or texts[index]
+        excerpt = _sanitize_prose(body)[:_GEMINI_CHARS_PER_SOURCE]
         if not url or not excerpt:
             continue
         source_rows.append(doc)
@@ -616,15 +587,15 @@ async def attach_synthesis_and_excerpts(
     gemini_model: str = "gemini-2.5-flash",
     gemini_timeout_seconds: float = 4.5,
 ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """Hydrate top docs from payload storage if needed, synthesize answer, and format snippets."""
-    top_docs = docs[:max_sources]
+    """Load stored text, rank passages across all results, and write a cited answer.
+
+    Results come back ordered by their best passage, which is also their snippet.
+    """
     missing_hashes: List[int] = []
-    for doc in top_docs:
+    for doc in docs[: max(max_sources, 10)]:
         if not doc.get("_full_text"):
-            raw_hash = doc.get("url_hash")
             try:
-                if raw_hash is not None and str(raw_hash).strip():
-                    missing_hashes.append(int(raw_hash))
+                missing_hashes.append(int(doc.get("url_hash") or ""))
             except (TypeError, ValueError):
                 continue
 
@@ -633,75 +604,74 @@ async def attach_synthesis_and_excerpts(
         payloads_map = await get_payloads_map(missing_hashes)
 
     synthesis_inputs: List[Dict[str, Any]] = []
-    for doc in top_docs:
-        full_txt = str(doc.get("_full_text") or "")
-        if not full_txt and decompress_fn is not None:
+    for doc in docs:
+        full_text = str(doc.get("_full_text") or "")
+        if not full_text and payloads_map and decompress_fn is not None:
             try:
-                raw_bytes = payloads_map.get(int(doc.get("url_hash", 0)))
-                if raw_bytes:
-                    full_txt = decompress_fn(raw_bytes) or ""
+                stored = payloads_map.get(int(doc.get("url_hash") or 0))
             except (TypeError, ValueError):
-                full_txt = ""
+                stored = None
+            full_text = (decompress_fn(stored) or "") if stored else ""
         synthesis_inputs.append(
             {
                 "url_hash": str(doc.get("url_hash") or ""),
                 "url": doc.get("url") or "",
                 "title": doc.get("title") or "",
                 "raw_snippet": doc.get("snippet") or "",
-                "full_text": full_txt,
+                "full_text": full_text,
             }
         )
+
+    passages = rank_passages(
+        query,
+        [
+            # Results arrive in the order their source ranked them, which is a weak signal
+            {"title": item["title"], "text": _document_text(item), "prior": 1.0 / (rank + 1)}
+            for rank, item in enumerate(synthesis_inputs)
+        ],
+    )
+    relevant = group_by_document(passages, per_document=_PASSAGES_PER_RESULT)
+    order = list(relevant) + [index for index in range(len(docs)) if index not in relevant]
 
     answer = None
     if (gemini_api_key or "").strip():
         answer = await synthesize_with_gemini(
             query,
-            synthesis_inputs,
+            [synthesis_inputs[index] for index in order[:max_sources]],
             api_key=gemini_api_key,
             model=gemini_model,
             timeout_seconds=gemini_timeout_seconds,
         )
     if answer is None:
-        answer = synthesize_grounded_answer(query, synthesis_inputs, max_sentences=4)
+        answer = _compose_answer(query, synthesis_inputs, passages, max_sentences=3)
 
     formatted_docs: List[Dict[str, Any]] = []
-    payload_lookup = {s["url"]: s["full_text"] for s in synthesis_inputs}
-    for doc in docs:
-        clean_doc = {k: v for k, v in doc.items() if k != "_full_text"}
-        raw_snip = str(clean_doc.get("snippet") or "")
-        body_for_excerpt = str(
-            doc.get("_full_text")
-            or payload_lookup.get(clean_doc.get("url", ""), "")
-            or raw_snip
-        )
-        clean_doc["snippet"] = (
-            extract_query_focused_snippet(query, body_for_excerpt, max_len=320)
-            or _sanitize_prose(raw_snip)[:320]
-        )
-        clean_doc["highlights"] = extract_query_highlights(
-            query, body_for_excerpt, num_highlights=2
-        )
+    for index in order:
+        clean_doc = {k: v for k, v in docs[index].items() if k != "_full_text"}
+        body = _document_text(synthesis_inputs[index])
+        excerpts = [
+            _fit_excerpt(query, _sanitize_prose(passage.text), _EXCERPT_CHARS)
+            for passage in relevant.get(index, [])
+        ]
+        excerpts = [excerpt for excerpt in excerpts if excerpt]
+        opening = _sanitize_prose(str(clean_doc.get("snippet") or ""))
+        clean_doc["snippet"] = excerpts[0] if excerpts else _fit_excerpt(query, opening, 320)
+        clean_doc["highlights"] = excerpts
         if include_markdown:
-            clean_doc["full_markdown"] = body_for_excerpt
+            clean_doc["full_markdown"] = body
         formatted_docs.append(clean_doc)
 
+    coverage = best_coverage(passages) or 0.0
+    if answer is not None and coverage < _MIN_ANSWER_COVERAGE:
+        answer = None
     if answer is not None:
-        if not answer.get("evaluation"):
-            answer["evaluation"] = calculate_evaluation_metrics(
-                query,
-                formatted_docs,
-                answer_text=str(answer.get("summary") or ""),
-                citations=answer.get("citations"),
-            )
-        eval_data = answer.get("evaluation")
-        if (
-            isinstance(eval_data, dict)
-            and (
-                float(eval_data.get("confidence_score") or 0.0) < 0.35
-                or float(eval_data.get("query_coverage") or 0.0) < 0.35
-            )
-        ):
-            answer = None
+        evaluation = answer.get("evaluation") or calculate_evaluation_metrics(
+            query,
+            formatted_docs,
+            answer_text=str(answer.get("summary") or ""),
+            citations=answer.get("citations"),
+        )
+        answer["evaluation"] = _grade_by_coverage(evaluation, coverage)
 
     return formatted_docs, answer
 

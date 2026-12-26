@@ -22,12 +22,13 @@ from services.common.rpc import (
 from spaces.crawler import app as legacy_crawler
 from spaces.crawler.db_turso import turso_crawler_client
 from spaces.crawler.dedup import extract_domain_host
-from spaces.crawler.discovery import discover_seed_urls_detailed
+from spaces.crawler.discovery import close_discovery_client, discover_seed_urls_detailed
 from spaces.crawler.logging_utils import get_logger
 from spaces.crawler.middleware import configure_middleware
 from spaces.crawler.robots import robots_manager
 from spaces.crawler.synthesis import extract_query_focused_snippet
 from spaces.crawler.url_safety import normalize_public_http_url
+from spaces.crawler.wiki_search import get_prefetched_page
 
 settings = CrawlerServiceSettings()
 logger = get_logger("neutron.service.crawler")
@@ -55,16 +56,21 @@ async def _crawl_one_outcome(
     fast_live: bool,
     include_full_text: bool,
     check_robots: bool,
+    defer_indexing: bool = False,
 ) -> neutron_pb.CrawlOutcome:
     """Execute robots check + live fetch for one URL and normalize into CrawlOutcome."""
-    try:
-        target_url = await normalize_public_http_url(target_url)
-    except ValueError as exc:
-        return neutron_pb.CrawlOutcome(
-            ok=False,
-            error=str(exc)[:120],
-            domain=extract_domain_host(target_url),
-        )
+    # Text that arrived with the search results needs no address or robots.txt check,
+    # because the page itself is never requested
+    in_hand = defer_indexing and get_prefetched_page(target_url) is not None
+    if not in_hand:
+        try:
+            target_url = await normalize_public_http_url(target_url)
+        except ValueError as exc:
+            return neutron_pb.CrawlOutcome(
+                ok=False,
+                error=str(exc)[:120],
+                domain=extract_domain_host(target_url),
+            )
     domain = extract_domain_host(target_url)
     t0 = time.perf_counter()
 
@@ -72,7 +78,7 @@ async def _crawl_one_outcome(
         return neutron_pb.CrawlOutcome(ok=False, error="Empty URL", domain=domain)
 
     try:
-        if check_robots:
+        if check_robots and not in_hand:
             allowed = await robots_manager.is_allowed(target_url)
             if not allowed:
                 return neutron_pb.CrawlOutcome(
@@ -91,6 +97,7 @@ async def _crawl_one_outcome(
             query=(query or "").strip() or None,
             fast_live=fast_live,
             include_full_text=include_full_text,
+            defer_indexing=defer_indexing,
         )
         dur_ms = round((time.perf_counter() - t0) * 1000)
 
@@ -104,7 +111,7 @@ async def _crawl_one_outcome(
 
         if doc.get("_full_text"):
             doc["snippet"] = (
-                extract_query_focused_snippet(query, doc["_full_text"], max_len=320)
+                extract_query_focused_snippet(query, doc["_full_text"], max_len=480)
                 or str(doc.get("snippet") or "")[:320]
             )
 
@@ -208,7 +215,7 @@ class CrawlerServiceImpl:
         sem = asyncio.Semaphore(settings.MAX_CONCURRENT_JIT_FETCHES)
 
         async with AsyncSession(impersonate="chrome124") as session:
-            async def _worker(url: str) -> None:
+            async def _worker(url: str) -> bool:
                 domain = extract_domain_host(url)
                 await event_queue.put(
                     neutron_pb.CrawlStreamEvent(
@@ -225,6 +232,7 @@ class CrawlerServiceImpl:
                         fast_live=True,
                         include_full_text=include_full_text,
                         check_robots=True,
+                        defer_indexing=True,
                     )
                 if outcome.robots_blocked:
                     evt_type = "crawl_blocked"
@@ -240,26 +248,14 @@ class CrawlerServiceImpl:
                         outcome=outcome,
                     )
                 )
+                return evt_type == "crawl_success"
 
             async def _run_batch() -> None:
                 tasks = [asyncio.create_task(_worker(u)) for u in fetch_targets]
                 try:
-                    done, pending = await asyncio.wait(
-                        tasks, timeout=settings.LIVE_JIT_DEADLINE_SECONDS
+                    await legacy_crawler.wait_for_pages(
+                        tasks, settings.LIVE_JIT_DEADLINE_SECONDS
                     )
-                    if pending:
-                        for p in pending:
-                            p.cancel()
-                        await asyncio.gather(*pending, return_exceptions=True)
-                    for t in done:
-                        if not t.cancelled():
-                            t.exception()
-                except asyncio.CancelledError:
-                    for t in tasks:
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    raise
                 finally:
                     await event_queue.put(None)
 
@@ -313,25 +309,21 @@ class CrawlerServiceImpl:
                             query=clean_query,
                             fast_live=True,
                             include_full_text=include_full_text,
+                            defer_indexing=True,
                         )
                     )
                     for url in fetch_targets
                 ]
-                done, pending = await asyncio.wait(
-                    tasks, timeout=settings.LIVE_JIT_DEADLINE_SECONDS
-                )
-                if pending:
-                    for p in pending:
-                        p.cancel()
-                    await asyncio.gather(*pending, return_exceptions=True)
-                for t in done:
+                await legacy_crawler.wait_for_pages(tasks, settings.LIVE_JIT_DEADLINE_SECONDS)
+                # Keep discovery order, so the most relevant pages come first
+                for t in tasks:
                     try:
                         item = t.result()
                         if isinstance(item, dict) and item:
                             crawled_docs.append(
                                 doc_to_proto(item, include_full_text=include_full_text)
                             )
-                    except Exception:
+                    except (Exception, asyncio.CancelledError):
                         continue
 
         return neutron_pb.DiscoverAndCrawlResponse(
@@ -367,6 +359,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             await _bg_task
         except asyncio.CancelledError:
             pass
+    await close_discovery_client()
     await turso_crawler_client.close()
 
 

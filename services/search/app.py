@@ -84,7 +84,11 @@ class SearchServiceImpl:
             max_sources=settings.SYNTHESIS_MAX_SOURCES,
             get_payloads_map=turso_crawler_client.get_payloads_map,
             decompress_fn=decompress_text,
-            gemini_api_key=settings.GEMINI_API_KEY,
+            gemini_api_key=(
+                settings.GEMINI_API_KEY
+                if len(reranked_hits) >= settings.GEMINI_MIN_RESULTS
+                else ""
+            ),
             gemini_model=settings.GEMINI_MODEL,
             gemini_timeout_seconds=settings.GEMINI_TIMEOUT_SECONDS,
         )

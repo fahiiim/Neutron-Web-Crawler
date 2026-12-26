@@ -39,8 +39,9 @@ _MAIN_CONTENT_SELECTORS = (
 )
 
 _BLOCK_SELECTORS = (
-    "h1, h2, h3, h4, p, li, blockquote, pre, td, th, summary, details"
+    "h1, h2, h3, h4, p, li, blockquote, pre, tr, td, th, summary, details"
 )
+_MAX_TABLE_ROW_CHARS = 600
 
 _JUNK_SELECTORS = (
     "script, style, noscript, svg, nav, footer, aside, "
@@ -107,6 +108,22 @@ _WAF_BODY_MARKERS = (
 )
 
 
+_MISSING_PAGE_TITLES = {"404 not found"}
+
+
+def is_waf_challenge_page(title: str, text: str) -> bool:
+    """Detect anti-bot interstitials only; missing or empty pages are not blocks."""
+    low_title = " ".join((title or "").lower().split())
+    if low_title in _MISSING_PAGE_TITLES:
+        return False
+    if low_title in _WAF_EXACT_TITLES or low_title.startswith(_WAF_PREFIX_TITLES):
+        return True
+
+    clean_text = (text or "").strip()
+    low_text = clean_text.lower()
+    return len(clean_text) < 2000 and any(marker in low_text for marker in _WAF_BODY_MARKERS)
+
+
 def is_waf_or_empty_page(title: str, text: str) -> bool:
     """Detect Cloudflare/Akamai/bot-challenge interstitials and near-empty shells."""
     clean_text = (text or "").strip()
@@ -114,17 +131,12 @@ def is_waf_or_empty_page(title: str, text: str) -> bool:
         return True
 
     low_title = " ".join((title or "").lower().split())
-    if low_title in _WAF_EXACT_TITLES or low_title.startswith(_WAF_PREFIX_TITLES):
+    if low_title in _MISSING_PAGE_TITLES:
         return True
-
     if low_title == "untitled document" and len(clean_text) < 200:
         return True
 
-    low_text = clean_text.lower()
-    if len(clean_text) < 2000 and any(marker in low_text for marker in _WAF_BODY_MARKERS):
-        return True
-
-    return False
+    return is_waf_challenge_page(title, text)
 
 
 def extract_outbound_links(
@@ -251,9 +263,36 @@ def _clean_node_text(node: Any) -> str:
     return _OPEN_BRACKET_SPACE_RE.sub(r"\1", spaced)
 
 
+def _format_table_row(row: Any) -> Optional[str]:
+    """Join a data row into one line so short facts (names, years, scores) keep their context.
+
+    Returns None for layout rows, whose cells are then handled one by one.
+    """
+    if row.css_first("table, p, li, h1, h2, h3, h4, pre, blockquote") is not None:
+        return None
+    cells = [_clean_node_text(cell) for cell in row.css("td, th")]
+    cells = [cell for cell in cells if cell]
+    line = " | ".join(cells)
+    if len(cells) < 2 or len(line) > _MAX_TABLE_ROW_CHARS:
+        return None
+    return line
+
+
+def _is_in_data_row(cell: Any) -> bool:
+    """Return True when a table cell is already covered by its formatted row."""
+    parent = cell.parent
+    while parent is not None and (parent.tag or "").lower() != "tr":
+        parent = parent.parent
+    return parent is not None and _format_table_row(parent) is not None
+
+
 def _format_node_as_markdown(node: Any) -> Optional[str]:
     """Convert a parsed HTML block node into clean Markdown syntax."""
     tag = (node.tag or "").lower()
+    if tag == "tr":
+        return _format_table_row(node)
+    if tag in ("td", "th") and _is_in_data_row(node):
+        return None
     text = _clean_node_text(node)
     if not text:
         return None

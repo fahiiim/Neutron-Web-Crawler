@@ -4,11 +4,21 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timezone
 import json
 import time
-from typing import Any, AsyncGenerator, Coroutine, Dict, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Coroutine,
+    Dict,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 import urllib.parse
 import uuid
 
@@ -264,6 +274,49 @@ def _is_remote_downstream(url: str) -> bool:
     return not any(h in low for h in ("127.0.0.1", "localhost", "0.0.0.0", "testserver"))
 
 
+def _index_is_enough(
+    cached_docs: List[Dict[str, Any]], cached_resp: Optional[neutron_pb.QueryIndexResponse]
+) -> bool:
+    """Trust the stored index alone only when its pages match the question well."""
+    if cached_resp is None or len(cached_docs) < settings.JIT_CACHE_THRESHOLD:
+        return False
+    answer = proto_to_answer(cached_resp.answer, has_answer=cached_resp.has_answer)
+    return bool(answer) and (answer.get("evaluation") or {}).get("relevance_grade") == "High"
+
+
+class _EarlyStream:
+    """Start reading a stream now, so its work overlaps with what runs before it is used."""
+
+    _END = object()
+
+    def __init__(self, stream: AsyncIterator[Any]) -> None:
+        self._queue: "asyncio.Queue[Any]" = asyncio.Queue()
+        self._task = asyncio.create_task(self._read(stream))
+
+    async def _read(self, stream: AsyncIterator[Any]) -> None:
+        try:
+            async for item in stream:
+                await self._queue.put(item)
+        except Exception as exc:
+            await self._queue.put(exc)
+        else:
+            await self._queue.put(self._END)
+
+    async def __aiter__(self) -> AsyncGenerator[Any, None]:
+        while True:
+            item = await self._queue.get()
+            if item is self._END:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    async def close(self) -> None:
+        """Stop reading. Safe to call more than once."""
+        self._task.cancel()
+        await asyncio.gather(self._task, return_exceptions=True)
+
+
 async def _execute_gateway_search(
     clean_query: str,
     *,
@@ -329,52 +382,89 @@ async def _execute_gateway_search(
         "record_hot_topic",
     )
 
+    async def query_index() -> neutron_pb.QueryIndexResponse:
+        """Query the stored index, retrying once while a sleeping service wakes up."""
+        attempts = 2 if _is_remote_downstream(settings.SEARCH_SERVICE_URL) else 1
+        for attempt in range(attempts):
+            try:
+                return await search_client.query_index(
+                    neutron_pb.QueryIndexRequest(
+                        query=clean_query,
+                        limit=limit,
+                        mode=mode,
+                        include_markdown=include_markdown,
+                        include_domains=include_domains or [],
+                        exclude_domains=exclude_domains or [],
+                        search_type=resolved_search_type,
+                        category=category or "",
+                        start_published_date=start_published_date or "",
+                        end_published_date=end_published_date or "",
+                        subpages=subpages,
+                        subpage_targets=subpage_targets or [],
+                    ),
+                    headers=headers,
+                )
+            except Exception:
+                if attempt == attempts - 1:
+                    raise
+                _maybe_wake_downstream()
+                await asyncio.sleep(1.5)
+        raise RuntimeError("unreachable")
+
+    async def crawl_live() -> List[neutron_pb.SearchDocument]:
+        """Search the live web, retrying once while a sleeping service wakes up."""
+        attempts = 2 if _is_remote_downstream(settings.CRAWLER_SERVICE_URL) else 1
+        for attempt in range(attempts):
+            try:
+                response = await crawler_client.discover_and_crawl(
+                    neutron_pb.DiscoverAndCrawlRequest(
+                        query=clean_query,
+                        max_pages=8,
+                        mode=mode,
+                        include_full_text=True,
+                    ),
+                    headers=headers,
+                )
+                return list(response.documents)
+            except Exception as exc:
+                if attempt < attempts - 1:
+                    _maybe_wake_downstream()
+                    await asyncio.sleep(2.0)
+                else:
+                    logger.warning(
+                        "gateway_crawler_rpc_failed", request_id=request_id, error=str(exc)
+                    )
+        return []
+
     search_ok = True
     search_err = ""
     cached_resp = None
     cached_docs: List[Dict[str, Any]] = []
-    index_t0 = time.perf_counter()
-    is_remote_search = _is_remote_downstream(settings.SEARCH_SERVICE_URL)
-    search_attempts = 2 if is_remote_search else 1
-    for search_attempt in range(search_attempts):
+    live_proto_docs: List[neutron_pb.SearchDocument] = []
+    crawl_ms = 0
+    started = time.perf_counter()
+    # Both run together, so a question the index cannot answer loses no time
+    crawl_task = asyncio.create_task(crawl_live()) if livecrawl != "never" else None
+    try:
         try:
-            cached_resp = await search_client.query_index(
-                neutron_pb.QueryIndexRequest(
-                    query=clean_query,
-                    limit=limit,
-                    mode=mode,
-                    include_markdown=include_markdown,
-                    include_domains=include_domains or [],
-                    exclude_domains=exclude_domains or [],
-                    search_type=resolved_search_type,
-                    category=category or "",
-                    start_published_date=start_published_date or "",
-                    end_published_date=end_published_date or "",
-                    subpages=subpages,
-                    subpage_targets=subpage_targets or [],
-                ),
-                headers=headers,
-            )
+            cached_resp = await query_index()
             cached_docs = [proto_to_doc(d, include_full_text=False) for d in cached_resp.results]
-            search_ok = True
-            break
         except Exception as exc:
             search_ok = False
             search_err = str(exc)
-            if search_attempt < search_attempts - 1:
-                _maybe_wake_downstream()
-                await asyncio.sleep(1.5)
-            else:
-                logger.warning("gateway_search_rpc_failed", request_id=request_id, error=search_err)
-    index_ms = round((time.perf_counter() - index_t0) * 1000)
+            logger.warning("gateway_search_rpc_failed", request_id=request_id, error=search_err)
+        index_ms = round((time.perf_counter() - started) * 1000)
 
-    should_crawl = False
-    if livecrawl == "always":
-        should_crawl = True
-    elif livecrawl == "never":
-        should_crawl = False
-    else:  # fallback
-        should_crawl = refresh or len(cached_docs) < settings.JIT_CACHE_THRESHOLD
+        should_crawl = crawl_task is not None and (
+            livecrawl == "always" or refresh or not _index_is_enough(cached_docs, cached_resp)
+        )
+        if should_crawl and crawl_task is not None:
+            live_proto_docs = await crawl_task
+            crawl_ms = round((time.perf_counter() - started) * 1000)
+    finally:
+        if crawl_task is not None and not crawl_task.done():
+            crawl_task.cancel()
+            await asyncio.gather(crawl_task, return_exceptions=True)
 
     if not should_crawl and cached_resp is not None:
         total_ms = round((time.perf_counter() - total_t0) * 1000)
@@ -395,31 +485,6 @@ async def _execute_gateway_search(
             _search_cache.set(cache_key, payload)
         return payload
 
-    live_proto_docs: List[neutron_pb.SearchDocument] = []
-    crawl_t0 = time.perf_counter()
-    if should_crawl:
-        is_remote_crawler = _is_remote_downstream(settings.CRAWLER_SERVICE_URL)
-        crawl_attempts = 2 if is_remote_crawler else 1
-        for crawl_attempt in range(crawl_attempts):
-            try:
-                crawl_resp = await crawler_client.discover_and_crawl(
-                    neutron_pb.DiscoverAndCrawlRequest(
-                        query=clean_query,
-                        max_pages=8,
-                        mode=mode,
-                        skip_urls=[] if refresh else [d["url"] for d in cached_docs if d.get("url")],
-                        include_full_text=True,
-                    ),
-                    headers=headers,
-                )
-                live_proto_docs = list(crawl_resp.documents)
-                break
-            except Exception as exc:
-                if crawl_attempt < crawl_attempts - 1:
-                    _maybe_wake_downstream()
-                    await asyncio.sleep(2.0)
-                else:
-                    logger.warning("gateway_crawler_rpc_failed", request_id=request_id, error=str(exc))
     live_proto_docs = [
         doc
         for doc in live_proto_docs
@@ -433,7 +498,6 @@ async def _execute_gateway_search(
             end_date=end_published_date,
         )
     ]
-    crawl_ms = round((time.perf_counter() - crawl_t0) * 1000)
 
     if not search_ok and not live_proto_docs:
         _maybe_wake_downstream()
@@ -491,7 +555,7 @@ async def _execute_gateway_search(
             seen_urls.add(ld.url)
             combined_proto.append(ld)
 
-    synth_pool = combined_proto[: max(limit, 12)]
+    synth_pool = combined_proto[: max(limit, 16)]
     synth_ms = 0
     if search_ok:
         synth_t0 = time.perf_counter()
@@ -1317,6 +1381,8 @@ async def search_stream(
         "record_hot_topic",
     )
 
+    live_streams: List[_EarlyStream] = []
+
     async def event_generator() -> AsyncGenerator[Dict[str, str], None]:
         total_t0 = time.perf_counter()
         inc_tuple = tuple(sorted(inc_list or []))
@@ -1377,6 +1443,24 @@ async def search_stream(
         st_clean = (type or "auto").strip().lower()
         resolved_search_type = classify_query_intent(clean_query) if st_clean == "auto" else st_clean
 
+        def start_live_search() -> _EarlyStream:
+            return _EarlyStream(
+                crawler_client.stream_crawl(
+                    neutron_pb.StreamCrawlRequest(
+                        query=clean_query,
+                        max_pages=8,
+                        mode=mode,
+                        include_full_text=True,
+                        force_refresh=refresh,
+                    ),
+                    headers=headers,
+                )
+            )
+
+        # Start searching the web while the stored index is being checked
+        live_streams.append(start_live_search())
+        crawl_t0 = time.perf_counter()
+
         is_remote_search = _is_remote_downstream(settings.SEARCH_SERVICE_URL)
         search_attempts = 2 if is_remote_search else 1
         for search_attempt in range(search_attempts):
@@ -1429,8 +1513,10 @@ async def search_stream(
             ),
         }
 
-        should_crawl = refresh or len(cached_docs) < settings.JIT_CACHE_THRESHOLD
+        should_crawl = refresh or not _index_is_enough(cached_docs, cached_resp)
         added_live = False
+        if not should_crawl:
+            await live_streams[-1].close()
         if should_crawl and not await request.is_disconnected():
             yield {
                 "event": "discovery_start",
@@ -1443,7 +1529,6 @@ async def search_stream(
                 "data": json.dumps({"message": "Discovering live web sources..."}),
             }
 
-            crawl_t0 = time.perf_counter()
             seen_urls = {d.get("url") for d in cached_docs if d.get("url")}
             is_remote_crawler = _is_remote_downstream(settings.CRAWLER_SERVICE_URL)
             max_crawl_attempts = 3 if is_remote_crawler else 1
@@ -1452,17 +1537,9 @@ async def search_stream(
                     return
                 try:
                     crawl_ok = True
-                    async for ev in crawler_client.stream_crawl(
-                        neutron_pb.StreamCrawlRequest(
-                            query=clean_query,
-                            max_pages=8,
-                            mode=mode,
-                            skip_urls=[] if refresh else list(seen_urls),
-                            include_full_text=True,
-                            force_refresh=refresh,
-                        ),
-                        headers=headers,
-                    ):
+                    if crawl_attempt > 0:
+                        live_streams.append(start_live_search())
+                    async for ev in live_streams[-1]:
                         if await request.is_disconnected():
                             return
                         etype = ev.event_type
@@ -1652,7 +1729,17 @@ async def search_stream(
             ),
         }
 
-    return EventSourceResponse(event_generator())
+    async def closing_live_searches() -> AsyncGenerator[Dict[str, str], None]:
+        """Stop any live search still running when the visitor leaves or the answer is done."""
+        try:
+            async with aclosing(event_generator()) as events:
+                async for event in events:
+                    yield event
+        finally:
+            for stream in live_streams:
+                await stream.close()
+
+    return EventSourceResponse(closing_live_searches())
 
 
 if __name__ == "__main__":
