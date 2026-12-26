@@ -49,22 +49,24 @@ export const StatsDrawer: React.FC<StatsDrawerProps> = ({
     await handleRefresh();
   };
 
+  const online = stats !== null && stats.connected !== false;
+
   const metrics = [
     {
       label: "Indexed pages",
-      value: stats?.pages_indexed?.toLocaleString() ?? "0",
+      value: stats?.pages_indexed?.toLocaleString() ?? "–",
     },
     {
       label: "Domains",
-      value: stats?.domains_covered?.toLocaleString() ?? "0",
+      value: stats?.domains_covered?.toLocaleString() ?? "–",
     },
     {
-      label: "Frontier queue",
-      value: stats?.frontier_pending?.toLocaleString() ?? "0",
+      label: "Pages waiting",
+      value: stats?.frontier_pending?.toLocaleString() ?? "–",
     },
     {
-      label: "Stored snapshots",
-      value: stats?.payloads_stored?.toLocaleString() ?? "0",
+      label: "Stored page texts",
+      value: stats?.payloads_stored?.toLocaleString() ?? "–",
     },
   ];
 
@@ -73,86 +75,57 @@ export const StatsDrawer: React.FC<StatsDrawerProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Index overview"
-      className="drawer-overlay fixed inset-0 z-50 backdrop-blur-sm flex justify-end"
+      className="overlay justify-end"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="stats-drawer w-full max-w-sm h-full flex flex-col">
-        <div className="px-5 h-16 border-b border-line flex items-center justify-between">
-          <h2 className="text-sm font-semibold text-ink">Index overview</h2>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={handleRefresh}
-              aria-label="Refresh stats"
-              className="icon-button"
-            >
-              <RefreshCw
-                className={`w-4 h-4 ${refreshing ? "animate-spin text-accent" : ""}`}
-              />
+      <div className="w-full max-w-md h-full bg-white flex flex-col overflow-y-auto">
+        <div className="px-6 pt-5 pb-4 flex items-center justify-between">
+          <h2 className="section-title">Index overview</h2>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={handleRefresh} aria-label="Refresh numbers" className="button button-quiet button-icon">
+              <RefreshCw className={refreshing ? "animate-spin" : ""} />
             </button>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close panel"
-              className="icon-button"
-            >
-              <X className="w-4 h-4" />
+            <button type="button" onClick={onClose} aria-label="Close panel" className="button button-quiet button-icon">
+              <X />
             </button>
           </div>
         </div>
 
-        <div className="p-5 space-y-5 flex-1 overflow-y-auto">
+        <div className="px-6 pb-8 space-y-3 flex-1">
           <div className="grid grid-cols-2 gap-3">
             {metrics.map((m) => (
-              <div
-                key={m.label}
-                className="metric-card"
-              >
-                <div className="text-xs text-muted">{m.label}</div>
-                <div className="mt-1.5 text-xl font-semibold text-ink tabular-nums">
-                  {m.value}
-                </div>
+              <div key={m.label} className="stat">
+                <div className="stat-value">{m.value}</div>
+                <div className="mt-1.5 text-sm text-g-mid">{m.label}</div>
               </div>
             ))}
           </div>
 
-          <div className="metric-card flex items-center justify-between text-xs">
-            <span className="text-muted">Gateway status</span>
-            <span className="text-ink">
-              {stats?.connected === false ? "Disconnected" : "Connected"}
+          <div className="stat flex items-center justify-between text-[15px]">
+            <span>Search service</span>
+            <span className="inline-flex items-center gap-2 font-medium">
+              <span className={`w-2 h-2 rounded-full ${online ? "bg-indigo" : "bg-g-mid"}`} />
+              {stats === null ? "No answer yet" : online ? "Connected" : "Disconnected"}
             </span>
           </div>
 
-          <form
-            onSubmit={handleSaveEndpoint}
-            className="metric-card space-y-2.5"
-          >
-            <label
-              htmlFor="neutron-api-endpoint"
-              className="block text-xs text-muted"
-            >
-              Backend Gateway URL
+          <form onSubmit={handleSaveEndpoint} className="pt-6">
+            <label htmlFor="neutron-api-endpoint" className="field-label">
+              Server address
+              <input
+                id="neutron-api-endpoint"
+                type="url"
+                value={endpointInput}
+                onChange={(e) => setEndpointInput(e.target.value)}
+                placeholder="https://neutron-gateway.onrender.com"
+                className="field"
+              />
             </label>
-            <input
-              id="neutron-api-endpoint"
-              type="url"
-              value={endpointInput}
-              onChange={(e) => setEndpointInput(e.target.value)}
-              placeholder="https://neutron-gateway.onrender.com"
-              className="control-input"
-            />
-            <div className="flex items-center justify-between gap-2 pt-1">
-              <span className="text-[11px] text-muted">
-                {savedNotice ? "Saved" : "Leave blank for same origin"}
-              </span>
-              <button
-                type="submit"
-                className="button-primary px-3 py-1.5"
-              >
-                Apply
-              </button>
+            <div className="mt-3 flex items-center justify-between gap-3">
+              <span className="text-sm text-g-mid" role="status">{savedNotice ? "Saved" : "Leave empty to use the default server"}</span>
+              <button type="submit" className="button button-primary">Apply</button>
             </div>
           </form>
         </div>

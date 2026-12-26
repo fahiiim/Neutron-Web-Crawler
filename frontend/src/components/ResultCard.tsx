@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Bookmark, BookmarkCheck, BookOpen, Check, Copy, ExternalLink } from "lucide-react";
+import { ArrowUpRight, Bookmark, BookmarkCheck, BookOpen, Check, Copy } from "lucide-react";
 import type { SearchResult } from "../types";
 import type { ReaderTarget } from "./DocumentModal";
 import {
@@ -11,7 +11,6 @@ import {
 
 interface ResultCardProps {
   result: SearchResult;
-  index: number;
   query?: string;
   selected?: boolean;
   saved?: boolean;
@@ -21,6 +20,8 @@ interface ResultCardProps {
 
 function cleanSnippetText(raw: string): string {
   return raw
+    // Markdown marks left at the start of a quoted line
+    .replace(/^\s*(?:[>*|#-]+\s+)+/, "")
     .replace(/\s*\[(?:\d+|citation needed|edit|update)\]/gi, "")
     .replace(/\(\s*\/[^/\n]{2,55}\/(?:\s*(?:ⓘ|listen))?\s*[;,]?\s*/gi, "(")
     .replace(/\(\s*[;,:\s]+/g, "(")
@@ -46,7 +47,6 @@ function renderHighlightedSnippet(text: string, query: string): React.ReactNode 
 
 export const ResultCard: React.FC<ResultCardProps> = ({
   result,
-  index,
   query = "",
   selected = false,
   saved = false,
@@ -65,135 +65,78 @@ export const ResultCard: React.FC<ResultCardProps> = ({
     }
   };
 
-  let displayUrl = result.url;
+  let host = result.url;
+  let path = "";
   try {
     const parsed = new URL(result.url);
-    const path = parsed.pathname === "/" ? "" : parsed.pathname;
-    displayUrl = `${parsed.hostname.replace(/^www\./, "")}${path}`;
+    host = parsed.hostname.replace(/^www\./, "");
+    path = parsed.pathname === "/" ? "" : decodeURI(parsed.pathname);
   } catch {
-    displayUrl = result.url;
+    // Keep the raw address when it cannot be parsed
   }
 
   const safeHref = safeHttpUrl(result.url);
   const safeSnippet = cleanSnippetText(result.snippet || "");
   const crawledAge = result.crawled_at ? formatRelativeTime(result.crawled_at) : null;
+  // A highlight that only repeats the snippet adds nothing
+  const quotes = (result.highlights || [])
+    .map(cleanSnippetText)
+    .filter((quote) => quote && !safeSnippet.includes(quote.replace(/[….]+$/, "")));
 
   return (
-    <article
-      className={`result-card ${selected ? "result-card-selected" : ""}`}
-    >
-      <div className="source-line mb-2">
-        <span className="result-number">{String(index + 1).padStart(2, "0")}</span>
-        <span className="truncate">
-          {displayUrl}
-        </span>
-        {crawledAge && (
-          <span className="shrink-0">
-            · Fetched {crawledAge}
-          </span>
-        )}
+    <article className={`result ${selected ? "result-selected" : ""}`}>
+      <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 lg:block lg:pt-1">
+        <p className="truncate text-[15px] font-medium">{host}</p>
+        <p className="hidden lg:block truncate text-sm text-g-mid" title={path}>{path}</p>
+        {crawledAge && <p className="text-sm text-g-mid lg:mt-1">Fetched {crawledAge.toLowerCase()}</p>}
       </div>
 
-      <h3 className="result-title">
-        <a
-          href={safeHref}
-          target="_blank"
-          rel="noreferrer"
-          className="text-ink hover:text-accent transition-colors"
-        >
-          {result.title || result.url}
-        </a>
-      </h3>
+      <div className="min-w-0">
+        <h3 className="result-title">
+          <a href={safeHref} target="_blank" rel="noreferrer">
+            {result.title || result.url}
+          </a>
+        </h3>
 
-      {safeSnippet && (
-        <p className="mt-2 text-sm leading-6 text-muted">
-          {renderHighlightedSnippet(safeSnippet, query)}
-        </p>
-      )}
+        {safeSnippet && <p className="result-snippet mt-2">{renderHighlightedSnippet(safeSnippet, query)}</p>}
 
-      {result.highlights && result.highlights.length > 0 && (
-        <div className="mt-2 space-y-1">
-          {result.highlights.map((hl, i) => (
-            <div
-              key={i}
-              className="result-highlight"
-            >
-              "{cleanSnippetText(hl)}"
-            </div>
-          ))}
+        {quotes.length > 0 && (
+          <div className="mt-3 space-y-2">
+            {quotes.map((quote, i) => (
+              <p key={i} className="result-quote">{quote}</p>
+            ))}
+          </div>
+        )}
+
+        {result.subpages && result.subpages.length > 0 && (
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            {result.subpages.map((sp, i) => (
+              <a key={i} href={safeHttpUrl(sp.url)} target="_blank" rel="noreferrer" className="link-chip">
+                <span className="truncate">{sp.title || sp.url.split("/").pop() || sp.url}</span>
+                <ArrowUpRight className="w-3.5 h-3.5 shrink-0" />
+              </a>
+            ))}
+          </div>
+        )}
+
+        <div className="mt-4 flex flex-wrap items-center gap-x-6 gap-y-2">
+          <button
+            type="button"
+            onClick={() => onOpenReader({ url: result.url, urlHash: result.url_hash, title: result.title })}
+            className="text-button"
+          >
+            <BookOpen /> Read here
+          </button>
+          <button type="button" onClick={onSave} className={`text-button ${saved ? "text-button-active" : ""}`} aria-pressed={saved}>
+            {saved ? <BookmarkCheck /> : <Bookmark />} {saved ? "Saved" : "Save"}
+          </button>
+          <button type="button" onClick={handleCopy} className={`text-button ${copied ? "text-button-active" : ""}`}>
+            {copied ? <Check /> : <Copy />} {copied ? "Copied" : "Copy link"}
+          </button>
+          <a href={safeHref} target="_blank" rel="noreferrer" className="text-button">
+            <ArrowUpRight /> Open page
+          </a>
         </div>
-      )}
-
-      {result.subpages && result.subpages.length > 0 && (
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <span className="text-[10px] font-medium text-muted uppercase tracking-wider mr-1">
-            Subpages:
-          </span>
-          {result.subpages.map((sp, i) => (
-            <a
-              key={i}
-              href={safeHttpUrl(sp.url)}
-              target="_blank"
-              rel="noreferrer"
-              className="subpage-chip"
-            >
-              <span className="truncate max-w-[200px]">
-                {sp.title || sp.url.split("/").pop() || sp.url}
-              </span>
-              <ExternalLink className="w-2.5 h-2.5 shrink-0" />
-            </a>
-          ))}
-        </div>
-      )}
-
-      <div className="mt-3 flex items-center gap-5 text-xs">
-        <button
-          type="button"
-          onClick={() =>
-            onOpenReader({
-              url: result.url,
-              urlHash: result.url_hash,
-              title: result.title,
-            })
-          }
-          className="result-action"
-        >
-          <BookOpen className="w-3.5 h-3.5" />
-          <span>Reader</span>
-        </button>
-
-        <button type="button" onClick={onSave} className={`result-action ${saved ? "result-action-saved" : ""}`}>
-          {saved ? <BookmarkCheck className="w-3.5 h-3.5" /> : <Bookmark className="w-3.5 h-3.5" />}
-          <span>{saved ? "Saved" : "Save"}</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="result-action"
-        >
-          {copied ? (
-            <>
-              <Check className="w-3.5 h-3.5 text-white" />
-              <span className="text-white">Copied</span>
-            </>
-          ) : (
-            <>
-              <Copy className="w-3.5 h-3.5" />
-              <span>Copy link</span>
-            </>
-          )}
-        </button>
-
-        <a
-          href={safeHref}
-          target="_blank"
-          rel="noreferrer"
-          className="result-action"
-        >
-          <span>Open</span>
-          <ExternalLink className="w-3 h-3" />
-        </a>
       </div>
     </article>
   );

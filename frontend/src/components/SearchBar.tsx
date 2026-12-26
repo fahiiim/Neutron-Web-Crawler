@@ -126,13 +126,10 @@ export const SearchBar: React.FC<SearchBarProps> = ({
     <div ref={containerRef} className="relative w-full">
       <form
         onSubmit={handleSubmit}
-        className={`search-field flex items-center gap-3 border transition-colors ${
-          focused ? "search-field-focused" : ""
-        } ${compact ? "search-field-compact" : ""}`}
+        role="search"
+        className={`search-field ${focused ? "search-field-focused" : ""} ${compact ? "search-field-compact" : ""}`}
       >
-        <Search
-          className={`shrink-0 text-[#75817b] ${compact ? "w-4 h-4" : "w-4.5 h-4.5"}`}
-        />
+        <Search className={`shrink-0 text-indigo ${compact ? "w-5 h-5" : "w-6 h-6"}`} />
         <input
           ref={resolvedRef}
           type="text"
@@ -140,13 +137,10 @@ export const SearchBar: React.FC<SearchBarProps> = ({
           onChange={(e) => onChange(e.target.value)}
           onFocus={() => setFocused(true)}
           onKeyDown={handleKeyDown}
-          placeholder="Search the web..."
+          placeholder="Ask a question or search"
           aria-label="Search query"
           autoComplete="off"
           spellCheck="false"
-          className={`flex-1 min-w-0 bg-transparent text-[#1d2a25] placeholder:text-[#8b948e] focus:outline-none ${
-            compact ? "text-sm" : "text-[15px]"
-          }`}
         />
 
         {query.length > 0 && (
@@ -157,55 +151,36 @@ export const SearchBar: React.FC<SearchBarProps> = ({
               resolvedRef.current?.focus();
             }}
             aria-label="Clear query"
-            className="p-1 text-[#7b857e] hover:text-[#1d2a25] transition-colors cursor-pointer"
+            className="p-1.5 text-g-mid hover:text-black"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
-        )}
-
-        {!compact && query.length === 0 && (
-          <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 text-[11px] text-[#7f8982] border border-[#dfe2da] rounded">
-            /
-          </kbd>
         )}
 
         <button
           type="submit"
           disabled={loading || !query.trim()}
           aria-label="Submit search"
-          className={`search-submit inline-flex items-center justify-center shrink-0 font-medium disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer ${
-            compact
-              ? "rounded-md px-2.5 py-1 text-xs"
-              : "rounded-lg px-3.5 py-1.5 text-xs"
-          }`}
+          className="search-submit"
         >
-          {loading ? (
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          ) : compact ? (
-            <ArrowRight className="w-3.5 h-3.5" />
-          ) : (
-            "Search"
-          )}
+          {!compact && <span>Search</span>}
+          {loading ? <Loader2 className="w-5 h-5 animate-spin" /> : <ArrowRight className="w-5 h-5" />}
         </button>
       </form>
 
       {dropdownItems.length > 0 && (
-        <div className="absolute left-0 right-0 mt-2 bg-white border border-[#dfe2da] rounded-xl overflow-hidden shadow-xl z-40">
+        <div className="search-options">
           {showRecent && (
-            <div className="flex items-center justify-between px-3.5 py-2 border-b border-[#e7e8e1] text-[11px] text-[#707b74]">
-              <span>Recent</span>
+            <div className="flex items-center justify-between px-3.5 pt-1.5 pb-2 text-sm text-g-mid">
+              <span>Recent searches</span>
               {onClearRecent && (
-                <button
-                  type="button"
-                  onClick={onClearRecent}
-                  className="hover:text-[#1d2a25] transition-colors cursor-pointer"
-                >
+                <button type="button" onClick={onClearRecent} className="hover:text-indigo">
                   Clear
                 </button>
               )}
             </div>
           )}
-          <ul role="listbox" className="py-1">
+          <ul>
             {dropdownItems.map((item, idx) => (
               <li key={item}>
                 <button
@@ -216,17 +191,9 @@ export const SearchBar: React.FC<SearchBarProps> = ({
                     onChange(item);
                     onSubmit(item);
                   }}
-                  className={`w-full flex items-center gap-2.5 px-3.5 py-2 text-left text-sm transition-colors cursor-pointer ${
-                    idx === activeIndex
-                      ? "bg-[#edf2ec] text-[#1d2a25]"
-                      : "text-[#59645d] hover:bg-[#f5f6f1] hover:text-[#1d2a25]"
-                  }`}
+                  className={`search-option ${idx === activeIndex ? "search-option-active" : ""}`}
                 >
-                  {showRecent ? (
-                    <History className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
-                  ) : (
-                    <Search className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
-                  )}
+                  {showRecent ? <History /> : <Search />}
                   <span className="truncate">{item}</span>
                 </button>
               </li>

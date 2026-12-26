@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Check, ChevronDown, ChevronUp, Loader2, Minus } from "lucide-react";
+import { Check, ChevronDown, Loader2, Minus } from "lucide-react";
 import type { CrawlItemStatus } from "../types";
 
 export type { CrawlItemStatus };
@@ -24,65 +24,44 @@ export const CrawlProgressDrawer: React.FC<CrawlProgressDrawerProps> = ({
   const completedCount = items.filter((i) => i.status !== "pending").length;
 
   return (
-    <div className="mb-4">
-      <div className="flex items-center justify-between gap-3 text-xs text-muted py-1">
-        <div className="flex items-center gap-2 min-w-0">
-          {active && <Loader2 className="w-3.5 h-3.5 animate-spin text-accent shrink-0" />}
+    <div className="mb-5">
+      <div className="flex items-center justify-between gap-3 text-[15px] text-g-mid">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {active && <Loader2 className="w-4 h-4 animate-spin text-indigo shrink-0" />}
           <span className="truncate">
             {active
-              ? statusText || "Checking live sources…"
-              : `Checked ${completedCount} live ${completedCount === 1 ? "source" : "sources"}`}
+              ? statusText || "Reading live pages…"
+              : `Read ${completedCount} live ${completedCount === 1 ? "page" : "pages"}`}
           </span>
         </div>
 
         {items.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1 text-muted hover:text-ink transition-colors shrink-0 cursor-pointer"
-          >
-            <span>{expanded ? "Hide" : "Details"}</span>
-            {expanded ? (
-              <ChevronUp className="w-3.5 h-3.5" />
-            ) : (
-              <ChevronDown className="w-3.5 h-3.5" />
-            )}
+          <button type="button" onClick={() => setExpanded((prev) => !prev)} aria-expanded={expanded} className="text-button shrink-0">
+            {expanded ? "Hide pages" : "Show pages"}
+            <ChevronDown className={`transition-transform ${expanded ? "rotate-180" : ""}`} />
           </button>
         )}
       </div>
 
       {expanded && items.length > 0 && (
-        <div className="surface-card rounded-lg p-3 mt-1.5 space-y-2 max-h-56 overflow-y-auto">
+        <div className="panel mt-3 space-y-2.5 max-h-64 overflow-y-auto text-[15px]">
           {items.map((item) => (
-            <div
-              key={item.url}
-              className="flex items-center justify-between gap-3 text-xs"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                {item.status === "pending" && (
-                  <Loader2 className="w-3 h-3 animate-spin text-neutral-400 shrink-0" />
-                )}
-                {item.status === "success" && (
-                  <Check className="w-3 h-3 text-accent shrink-0" />
-                )}
-                {(item.status === "blocked" || item.status === "error") && (
-                  <Minus className="w-3 h-3 text-[#9aa29b] shrink-0" />
-                )}
-                <span className="text-[11px] text-ink truncate">
-                  {item.domain}
-                </span>
-                {item.title && (
-                  <span className="text-muted truncate hidden sm:inline">
-                    {item.title}
-                  </span>
-                )}
+            <div key={item.url} className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5 min-w-0">
+                {item.status === "pending" && <Loader2 className="w-4 h-4 animate-spin text-g-mid shrink-0" />}
+                {item.status === "success" && <Check className="w-4 h-4 text-indigo shrink-0" />}
+                {(item.status === "blocked" || item.status === "error") && <Minus className="w-4 h-4 text-g-mid shrink-0" />}
+                <span className="font-medium shrink-0 max-w-[45%] truncate">{item.domain}</span>
+                {item.title && <span className="text-g-mid truncate hidden sm:inline">{item.title}</span>}
               </div>
-              <span className="text-[11px] text-muted shrink-0">
+              <span className="text-sm text-g-mid shrink-0 tabular-nums">
                 {item.status === "pending"
-                  ? "fetching"
+                  ? "Reading"
                   : item.durationMs
-                    ? `${item.durationMs}ms`
-                    : item.status}
+                    ? `${item.durationMs} ms`
+                    : item.status === "blocked"
+                      ? "Not allowed"
+                      : "Failed"}
               </span>
             </div>
           ))}

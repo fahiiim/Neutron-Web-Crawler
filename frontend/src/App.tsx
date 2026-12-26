@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Filter, Link2, RefreshCw } from "lucide-react";
+import { ArrowRight, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { BrandMark } from "./components/BrandMark";
 import { Header } from "./components/Header";
 import { SearchBar } from "./components/SearchBar";
 import { AnswerCard } from "./components/AnswerCard";
@@ -12,6 +13,7 @@ import { StatsDrawer } from "./components/StatsDrawer";
 import { DocumentModal, type ReaderTarget } from "./components/DocumentModal";
 import { ArchitectureView } from "./components/ArchitectureView";
 import { PlaygroundView } from "./components/PlaygroundView";
+import { PrivacyView } from "./components/PrivacyView";
 import { SavedLibraryView } from "./components/SavedLibraryView";
 import type {
   EngineStats,
@@ -33,9 +35,9 @@ const SEARCH_MODES: { id: SearchMode; label: string }[] = [
 ];
 
 const EXAMPLE_QUERIES = [
-  "how does crispr work",
-  "rust ownership model",
-  "who wrote harry potter",
+  "who invented the world wide web",
+  "when was the eiffel tower built",
+  "how tall is mount everest",
   "latest james webb discoveries",
 ];
 
@@ -43,6 +45,8 @@ const RECENT_KEY = "neutron_recent_queries_v1";
 const SESSION_CACHE_PREFIX = "neutron_scache_v1:";
 const SESSION_CACHE_TTL_MS = 5 * 60 * 1000;
 const SAVED_PAGES_KEY = "neutron_saved_pages_v1";
+
+type View = "search" | "architecture" | "playground" | "saved" | "privacy";
 
 interface SearchFilters {
   includeDomains: string;
@@ -141,70 +145,94 @@ function appendFilterParams(params: URLSearchParams, filters: SearchFilters): vo
   if (filters.category) params.set("category", filters.category);
 }
 
-interface SearchFilterControlsProps {
-  value: SearchFilters;
+interface FilterButtonProps {
   open: boolean;
   activeCount: number;
   onToggle: () => void;
+}
+
+function FilterButton({ open, activeCount, onToggle }: FilterButtonProps) {
+  return (
+    <button type="button" className="mode inline-flex items-center gap-2 shrink-0" onClick={onToggle} aria-expanded={open}>
+      <SlidersHorizontal className="w-4 h-4" />
+      Filters
+      {activeCount > 0 && <span className="count">{activeCount}</span>}
+    </button>
+  );
+}
+
+interface FilterPanelProps {
+  value: SearchFilters;
   onChange: (value: SearchFilters) => void;
   onApply: () => void;
   onClear: () => void;
 }
 
-function SearchFilterControls({
-  value,
-  open,
-  activeCount,
-  onToggle,
-  onChange,
-  onApply,
-  onClear,
-}: SearchFilterControlsProps) {
+function FilterPanel({ value, onChange, onApply, onClear }: FilterPanelProps) {
   const update = (key: keyof SearchFilters, next: string) => onChange({ ...value, [key]: next });
 
   return (
-    <div className="w-full">
-      <button type="button" className={`filter-trigger ${activeCount ? "filter-trigger-active" : ""}`} onClick={onToggle}>
-        <Filter className="w-3.5 h-3.5" />
-        <span>Filters</span>
-        {activeCount > 0 && <span className="filter-count">{activeCount}</span>}
-      </button>
-      {open && (
-        <div className="filter-panel">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="filter-label">
-              Include domains
-              <input className="control-input" value={value.includeDomains} onChange={(event) => update("includeDomains", event.target.value)} placeholder="e.g. arxiv.org, nature.com" />
-            </label>
-            <label className="filter-label">
-              Exclude domains
-              <input className="control-input" value={value.excludeDomains} onChange={(event) => update("excludeDomains", event.target.value)} placeholder="e.g. medium.com" />
-            </label>
-            <label className="filter-label">
-              Fetched after
-              <input className="control-input" type="date" value={value.after} onChange={(event) => update("after", event.target.value)} />
-            </label>
-            <label className="filter-label">
-              Fetched before
-              <input className="control-input" type="date" value={value.before} onChange={(event) => update("before", event.target.value)} />
-            </label>
-            <label className="filter-label sm:col-span-2">
-              Source type
-              <select className="control-input" value={value.category} onChange={(event) => update("category", event.target.value)}>
-                <option value="">Any source</option>
-                <option value="research paper">Research papers</option>
-                <option value="github">GitHub</option>
-                <option value="news">News</option>
-                <option value="blog">Blogs</option>
-              </select>
-            </label>
-          </div>
-          <div className="mt-4 flex items-center justify-between gap-3">
-            <button type="button" onClick={onClear} className="text-xs text-muted hover:text-ink">Clear filters</button>
-            <button type="button" onClick={onApply} className="button-primary px-4 py-2">Apply filters</button>
+    <form
+      className="panel relative mt-4 text-black"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onApply();
+      }}
+    >
+      <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-4">
+        <label className="field-label">
+          Only these sites
+          <input className="field" value={value.includeDomains} onChange={(event) => update("includeDomains", event.target.value)} placeholder="arxiv.org, nature.com" />
+        </label>
+        <label className="field-label">
+          Leave out these sites
+          <input className="field" value={value.excludeDomains} onChange={(event) => update("excludeDomains", event.target.value)} placeholder="medium.com" />
+        </label>
+        <label className="field-label">
+          Fetched after
+          <input className="field" type="date" value={value.after} onChange={(event) => update("after", event.target.value)} />
+        </label>
+        <label className="field-label">
+          Fetched before
+          <input className="field" type="date" value={value.before} onChange={(event) => update("before", event.target.value)} />
+        </label>
+        <label className="field-label">
+          Source type
+          <select className="field" value={value.category} onChange={(event) => update("category", event.target.value)}>
+            <option value="">Any source</option>
+            <option value="research paper">Research papers</option>
+            <option value="github">GitHub</option>
+            <option value="news">News</option>
+            <option value="blog">Blogs</option>
+          </select>
+        </label>
+      </div>
+      <div className="mt-5 flex items-center justify-end gap-2">
+        <button type="button" onClick={onClear} className="button button-quiet">Clear</button>
+        <button type="submit" className="button button-primary">Apply filters</button>
+      </div>
+    </form>
+  );
+}
+
+function ResultsPlaceholder() {
+  return (
+    <div aria-hidden="true">
+      <div className="answer mb-6">
+        <div className="space-y-3.5">
+          {["92%", "100%", "64%"].map((width) => <div key={width} className="bone h-5 !bg-white" style={{ width }} />)}
+        </div>
+      </div>
+      {[70, 54, 62].map((width) => (
+        <div key={width} className="result">
+          <div className="bone h-4 w-32" />
+          <div className="space-y-3">
+            <div className="bone h-6" style={{ width: `${width}%` }} />
+            <div className="bone h-4 w-full max-w-[700px]" />
+            <div className="bone h-4 w-4/5 max-w-[560px]" />
           </div>
         </div>
-      )}
+      ))}
     </div>
   );
 }
@@ -222,13 +250,12 @@ function loadRecent(): string[] {
 }
 
 export function App() {
-  const [view, setView] = useState<"search" | "architecture" | "playground" | "saved">("search");
+  const [view, setView] = useState<View>("search");
   const [query, setQuery] = useState("");
   const [mode, setMode] = useState<SearchMode>("all");
   const [filters, setFilters] = useState<SearchFilters>(EMPTY_FILTERS);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [savedPages, setSavedPages] = useState<SavedPage[]>(loadSavedPages);
-  const [urlImportOpen, setUrlImportOpen] = useState(false);
   const [urlToRead, setUrlToRead] = useState("");
   const [urlImportBusy, setUrlImportBusy] = useState(false);
   const [urlImportError, setUrlImportError] = useState<string | null>(null);
@@ -344,7 +371,6 @@ export function App() {
         title: page.title || targetUrl,
         markdown: page.text,
       });
-      setUrlImportOpen(false);
       setUrlToRead("");
     } catch (error) {
       setUrlImportError(error instanceof Error ? error.message : "Unable to read that page.");
@@ -750,6 +776,10 @@ export function App() {
         stopStream();
         setView("playground");
         setSearched(false);
+      } else if (pageView === "privacy") {
+        stopStream();
+        setView("privacy");
+        setSearched(false);
       } else {
         stopStream();
         setView("search");
@@ -832,6 +862,14 @@ export function App() {
     window.history.pushState(null, "", "?view=playground");
   };
 
+  const handleOpenPrivacy = () => {
+    stopStream();
+    setView("privacy");
+    setSearched(false);
+    window.history.pushState(null, "", "?view=privacy");
+    window.scrollTo({ top: 0 });
+  };
+
   const handleOpenSaved = () => {
     stopStream();
     setView("saved");
@@ -854,8 +892,22 @@ export function App() {
 
   const activeFilterCount = Object.values(filters).filter(Boolean).length;
 
+  const isHome = view === "search" && !searched;
+  const modeButtons = SEARCH_MODES.map((m) => (
+    <button key={m.id} type="button" onClick={() => handleModeChange(m.id)} className="mode" aria-pressed={mode === m.id}>
+      {m.label}
+    </button>
+  ));
+  const filterButton = (
+    <FilterButton open={filtersOpen} activeCount={activeFilterCount} onToggle={() => setFiltersOpen((open) => !open)} />
+  );
+  const filterPanel = filtersOpen && (
+    <FilterPanel value={filters} onChange={setFilters} onApply={() => applyFilters(filters)} onClear={() => applyFilters(EMPTY_FILTERS)} />
+  );
+  const waking = retryCountdown !== null && retryCountdown > 0;
+
   return (
-    <div className="app-shell min-h-screen flex flex-col">
+    <div className="min-h-screen flex flex-col">
       <Header
         onGoHome={handleGoHome}
         onOpenSaved={handleOpenSaved}
@@ -865,6 +917,7 @@ export function App() {
         currentView={view}
         pagesIndexed={stats?.pages_indexed}
         savedCount={savedPages.length}
+        tone={isHome ? "indigo" : "light"}
       />
 
       {view === "saved" ? (
@@ -873,102 +926,89 @@ export function App() {
           onUpdate={updateSavedPage}
           onRemove={removeSavedPage}
           onOpenReader={(target) => setReaderTarget(target)}
+          onStartSearch={handleGoHome}
         />
       ) : view === "playground" ? (
-        <PlaygroundView onBack={handleGoHome} />
+        <PlaygroundView />
       ) : view === "architecture" ? (
-        <ArchitectureView
-          onBackToSearch={handleGoHome}
-          pagesIndexed={stats?.pages_indexed}
-        />
+        <ArchitectureView pagesIndexed={stats?.pages_indexed} />
+      ) : view === "privacy" ? (
+        <PrivacyView />
       ) : !searched ? (
-        <main className="home-main flex-1 px-4 sm:px-6 py-16 sm:py-24">
-          <div className="w-full max-w-3xl mx-auto">
-            <div className="home-kicker"><span className="kicker-rule" /> Open web research</div>
-            <h1 className="font-display home-title mt-5">Find the sources<br className="hidden sm:block" /> behind the story.</h1>
-            <p className="home-description mt-5 mb-8">A quieter way to search the open web, read original pages, and keep the evidence close.</p>
+        <main className="flex-1">
+          <section className="hero">
+            <div className="hero-art" aria-hidden="true">
+              <svg viewBox="0 0 800 800" fill="none">
+                <circle cx="400" cy="400" r="352" stroke="var(--pastel)" strokeOpacity="0.55" strokeWidth="1.5" />
+                <circle cx="400" cy="400" r="214" fill="var(--pastel)" />
+                <circle className="orbit" cx="152" cy="150" r="30" fill="white" />
+              </svg>
+            </div>
 
-            <SearchBar
-              query={query}
-              onChange={setQuery}
-              onSubmit={(q) => runSearch(q, mode)}
-              loading={loading}
-              recentQueries={recentQueries}
-              onClearRecent={clearRecent}
-              inputRef={searchInputRef}
-            />
+            <div className="hero-copy display">
+              <h1>Find the sources behind the story.</h1>
+            </div>
 
-            <div className="mt-4 flex flex-wrap items-center gap-1.5">
-              {SEARCH_MODES.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => handleModeChange(m.id)}
-                  className={`mode-chip ${
-                    mode === m.id
-                      ? "mode-chip-current"
-                      : ""
-                  }`}
-                >
-                  {m.label}
+            <div className="relative">
+              <p className="hero-text mb-7">Search the open web, get an answer with its sources, and read the original pages in one place.</p>
+              <SearchBar
+                query={query}
+                onChange={setQuery}
+                onSubmit={(q) => runSearch(q, mode)}
+                loading={loading}
+                recentQueries={recentQueries}
+                onClearRecent={clearRecent}
+                inputRef={searchInputRef}
+              />
+              <div className="mt-4 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none]">{modeButtons}</div>
+                {filterButton}
+              </div>
+              {filterPanel}
+            </div>
+          </section>
+
+          <div className="page grid lg:grid-cols-[minmax(0,1fr)_minmax(0,460px)] gap-x-[clamp(40px,7vw,120px)] gap-y-14">
+            <section>
+              <h2 className="section-title mb-4">Try a search</h2>
+              {trendingQueries.map((example) => (
+                <button key={example} type="button" onClick={() => runSearch(example, mode)} className="query-row">
+                  <span className="min-w-0 break-words">{example}</span>
+                  <ArrowRight />
                 </button>
               ))}
-            </div>
+            </section>
 
-            <SearchFilterControls
-              value={filters}
-              open={filtersOpen}
-              activeCount={activeFilterCount}
-              onToggle={() => setFiltersOpen((open) => !open)}
-              onChange={setFilters}
-              onApply={() => applyFilters(filters)}
-              onClear={() => applyFilters(EMPTY_FILTERS)}
-            />
-
-            {trendingQueries.length > 0 && (
-              <div className="mt-9">
-                <p className="eyebrow mb-3">A few places to begin</p>
-                <div className="flex flex-wrap items-center gap-2">
-                  {trendingQueries.map((example) => (
-                    <button key={example} type="button" onClick={() => runSearch(example, mode)} className="topic-chip">
-                      {example}<ArrowUpRight className="w-3 h-3" />
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="mt-8">
-              <button type="button" onClick={() => { setUrlImportOpen((open) => !open); setUrlImportError(null); }} className="text-sm font-medium text-accent hover:text-accent-strong inline-flex items-center gap-2">
-                <Link2 className="w-4 h-4" /> Read a page by URL
-              </button>
-              {urlImportOpen && (
-                <div className="url-import-card mt-3">
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      type="url"
-                      value={urlToRead}
-                      onChange={(event) => setUrlToRead(event.target.value)}
-                      onKeyDown={(event) => { if (event.key === "Enter") void readUrl(); }}
-                      placeholder="https://example.com/article"
-                      className="control-input flex-1"
-                      aria-label="Page URL to read"
-                    />
-                    <button type="button" onClick={() => void readUrl()} disabled={urlImportBusy || !urlToRead.trim()} className="button-primary whitespace-nowrap">
-                      {urlImportBusy ? "Fetching page…" : "Open reader"}
-                    </button>
-                  </div>
-                  <p className="mt-2 text-xs text-muted">Neutron checks that the page is public and follows its robots.txt rules.</p>
-                  {urlImportError && <p role="alert" className="mt-2 text-xs text-red-700">{urlImportError}</p>}
-                </div>
-              )}
-            </div>
+            <section className="panel self-start">
+              <h2 className="section-title">Read any page</h2>
+              <p className="mt-2 text-g-dark">Paste a link to get the text without ads or pop-ups. Neutron opens public pages only and follows each site&rsquo;s robots.txt.</p>
+              <form
+                className="mt-6 space-y-2.5"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void readUrl();
+                }}
+              >
+                <input
+                  type="url"
+                  value={urlToRead}
+                  onChange={(event) => setUrlToRead(event.target.value)}
+                  placeholder="https://example.com/article"
+                  className="field"
+                  aria-label="Page address"
+                />
+                <button type="submit" disabled={urlImportBusy || !urlToRead.trim()} className="button button-primary w-full min-h-[46px]">
+                  {urlImportBusy ? "Fetching the page…" : "Open in reader"}
+                </button>
+              </form>
+              {urlImportError && <p role="alert" className="notice mt-3">{urlImportError}</p>}
+            </section>
           </div>
         </main>
       ) : (
         <main className="flex-1 w-full">
           <div className="results-toolbar">
-            <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-4 pb-4 space-y-3">
+            <div className="grid grid-cols-[minmax(0,1fr)] lg:grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-3">
               <SearchBar
                 query={query}
                 onChange={setQuery}
@@ -979,144 +1019,97 @@ export function App() {
                 onClearRecent={clearRecent}
                 inputRef={searchInputRef}
               />
-
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-                  {SEARCH_MODES.map((m) => (
-                    <button key={m.id} type="button" onClick={() => handleModeChange(m.id)} className={`mode-chip ${mode === m.id ? "mode-chip-current" : ""}`}>
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-                <SearchFilterControls
-                  value={filters}
-                  open={filtersOpen}
-                  activeCount={activeFilterCount}
-                  onToggle={() => setFiltersOpen((open) => !open)}
-                  onChange={setFilters}
-                  onApply={() => applyFilters(filters)}
-                  onClear={() => applyFilters(EMPTY_FILTERS)}
-                />
+              <div className="flex items-center justify-between gap-2 min-w-0">
+                <div className="flex items-center gap-1 overflow-x-auto [scrollbar-width:none]">{modeButtons}</div>
+                {filterButton}
               </div>
             </div>
+            {filterPanel}
           </div>
 
-          <div className="max-w-4xl mx-auto px-4 sm:px-6 pt-7 pb-20">
-            <div className="flex items-center justify-between text-xs text-muted mb-4 flex-wrap gap-3">
-              <div className="flex items-center gap-2.5 flex-wrap">
-                <span>{loading && results.length === 0 ? (slowWake ? "Waking search services…" : "Searching the index…") : `${results.length} ${results.length === 1 ? "source" : "sources"}${elapsedMs !== null ? ` · ${(elapsedMs / 1000).toFixed(2)}s` : ""}`}</span>
-                {crawling && <span className="live-indicator"><span /> Checking live sources</span>}
-              </div>
+          <div className="px-[var(--pad)] pt-6 pb-24">
+            <div className="flex items-center justify-between gap-3 mb-4 text-[15px] text-g-mid">
+              <span role="status">
+                {loading && results.length === 0
+                  ? slowWake
+                    ? "Waking the search service. The first search can take a minute."
+                    : "Searching…"
+                  : `${results.length} ${results.length === 1 ? "source" : "sources"}${elapsedMs !== null ? ` in ${(elapsedMs / 1000).toFixed(2)} s` : ""}`}
+              </span>
               {activeQuery && !loading && (
-                <button
-                  type="button"
-                  onClick={() => runSearch(activeQuery, mode, false, true)}
-                  className="text-muted hover:text-ink transition-colors inline-flex items-center gap-1.5"
-                  title="Re-crawl live sources and refresh summary"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Refresh sources</span>
+                <button type="button" onClick={() => runSearch(activeQuery, mode, false, true)} className="text-button shrink-0" title="Read the live pages again and update the answer">
+                  <RefreshCw /> Refresh
                 </button>
               )}
             </div>
 
-            <CrawlProgressDrawer
-              active={crawling}
-              statusText={statusText}
-              items={crawlItems}
-            />
+            <CrawlProgressDrawer active={crawling} statusText={statusText} items={crawlItems} />
 
             {errorMsg && (
-              <div className="notice-card mb-5 text-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5">
-                  <span className="w-2 h-2 rounded-full bg-amber-600 shrink-0" />
-                  <span>{errorMsg}</span>
-                </div>
-                {retryCountdown !== null && retryCountdown > 0 && (
-                  <div className="flex items-center gap-2 text-xs shrink-0 self-end sm:self-auto">
-                    <span className="text-muted">Retrying in {retryCountdown}s</span>
+              <div role="alert" className="notice mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <span>{errorMsg}</span>
+                {waking && (
+                  <div className="flex items-center gap-3 shrink-0">
+                    <span className="tabular-nums">Trying again in {retryCountdown} s</span>
                     <button
                       type="button"
                       onClick={() => {
                         setRetryCountdown(null);
                         runSearch(activeQuery, mode, false, true);
                       }}
-                      className="button-secondary px-3 py-1.5"
+                      className="button button-primary"
                     >
-                      Retry now
+                      Try now
                     </button>
                   </div>
                 )}
               </div>
             )}
 
-            {answer && (
-              <AnswerCard
-                answer={answer}
-                results={results}
-                onOpenReader={(target) => setReaderTarget(target)}
-              />
-            )}
+            {answer && <AnswerCard answer={answer} results={results} onOpenReader={(target) => setReaderTarget(target)} />}
 
             {results.length > 0 ? (
-              <div>
-                {results.map((result, idx) => (
-                  <ResultCard
-                    key={`${result.url}-${idx}`}
-                    result={result}
-                    index={idx}
-                    query={activeQuery}
-                    selected={idx === selectedIdx}
-                    saved={savedPages.some((page) => page.url === result.url)}
-                    onSave={() => toggleSavedPage(result)}
-                    onOpenReader={(target) => setReaderTarget(target)}
-                  />
-                ))}
-              </div>
-            ) : !loading ? (
-              <div className="py-16 text-center">
-                {retryCountdown !== null && retryCountdown > 0 ? (
-                  <div className="flex flex-col items-center justify-center">
-                    <div className="w-5 h-5 border-2 border-white/20 border-t-white rounded-full animate-spin mb-3" />
-                    <p className="text-sm text-muted">
-                      Search services are waking. Retrying in {retryCountdown}s…
-                    </p>
+              results.map((result, idx) => (
+                <ResultCard
+                  key={`${result.url}-${idx}`}
+                  result={result}
+                  query={activeQuery}
+                  selected={idx === selectedIdx}
+                  saved={savedPages.some((page) => page.url === result.url)}
+                  onSave={() => toggleSavedPage(result)}
+                  onOpenReader={(target) => setReaderTarget(target)}
+                />
+              ))
+            ) : loading || waking ? (
+              <ResultsPlaceholder />
+            ) : (
+              !errorMsg && (
+                <div className="py-14">
+                  <h2 className="section-title">Nothing found for &ldquo;{activeQuery}&rdquo;</h2>
+                  <p className="mt-3 text-g-mid">Try fewer words, or search every type of source.</p>
+                  <div className="mt-6 flex flex-wrap gap-2">
+                    <button type="button" onClick={() => runSearch(activeQuery, mode)} className="button button-primary">Search again</button>
+                    {mode !== "all" && (
+                      <button type="button" onClick={() => handleModeChange("all")} className="button button-quiet">Search all sources</button>
+                    )}
                   </div>
-                ) : (
-                  <>
-                    <p className="text-sm text-muted">
-                      No matching pages found for &ldquo;{activeQuery}&rdquo;.
-                    </p>
-                    <div className="mt-4 flex items-center justify-center gap-3 text-xs">
-                      {mode !== "all" && (
-                        <button
-                          type="button"
-                          onClick={() => handleModeChange("all")}
-                          className="button-secondary px-3 py-1.5"
-                        >
-                          Search all sources
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => runSearch(activeQuery, mode)}
-                        className="button-primary px-3 py-1.5"
-                      >
-                        Retry
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            ) : null}
+                </div>
+              )
+            )}
           </div>
         </main>
       )}
 
       <footer className="site-footer">
-        <span>Neutron</span>
-        <span>No accounts · Query trends are aggregated</span>
-        <a href={apiUrl("/privacy")}>Privacy</a>
+        <span className="brand text-white">
+          <BrandMark /> Neutron
+        </span>
+        <span>No accounts. Search trends are counted without your identity.</span>
+        <span className="flex gap-6">
+          <a href="https://github.com/fahiiim/Neutron-Web-Crawler" target="_blank" rel="noreferrer">Source code</a>
+          <a href={apiUrl("/docs")} target="_blank" rel="noreferrer">API reference</a>
+          <button type="button" onClick={handleOpenPrivacy} className="hover:text-white">Privacy</button>
+        </span>
       </footer>
 
       <DocumentModal

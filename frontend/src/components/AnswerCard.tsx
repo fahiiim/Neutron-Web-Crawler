@@ -1,5 +1,4 @@
 import React from "react";
-import { ArrowUpRight, BookOpenText } from "lucide-react";
 import type { AnswerCitation, GroundedAnswer, SearchResult } from "../types";
 import type { ReaderTarget } from "./DocumentModal";
 
@@ -29,44 +28,44 @@ export const AnswerCard: React.FC<AnswerCardProps> = ({ answer, results, onOpenR
 
   const tokens = answer.summary.split(/(\[\d+\])/g);
 
+  const citations = answer.citations || [];
+
   return (
-    <section aria-label="Summary from search sources" className="answer-card">
-      <div className="flex items-center justify-between gap-3 mb-3">
-        <div className="flex items-center gap-2.5">
-          <BookOpenText className="w-4 h-4 text-accent" />
-          <h2 className="text-sm font-semibold text-ink">Summary</h2>
-          <span className="text-xs text-muted">From {answer.citations?.length || results.length} sources</span>
-        </div>
-        <span className="evidence-label">Citations open the source text</span>
+    <section aria-label="Answer from search sources" className="answer mb-6">
+      <div>
+        <h2 className="mb-4 text-[15px] font-medium text-indigo">Answer</h2>
+        <p className="answer-text">
+          {tokens.map((token, index) => {
+            const match = /^\[(\d+)\]$/.exec(token);
+            if (!match) return <React.Fragment key={index}>{token}</React.Fragment>;
+            const citationIndex = Number(match[1]);
+            const citation = citationMap.get(citationIndex);
+            return (
+              <button
+                key={index}
+                type="button"
+                onClick={() => openCitation(citationIndex)}
+                title={citation ? `${citation.domain}: ${citation.title}` : `Source ${citationIndex}`}
+                aria-label={`Read source ${citationIndex}`}
+                className="citation"
+              >
+                {citationIndex}
+              </button>
+            );
+          })}
+        </p>
       </div>
 
-      <p className="summary-copy">
-        {tokens.map((token, index) => {
-          const match = /^\[(\d+)\]$/.exec(token);
-          if (!match) return <React.Fragment key={index}>{token}</React.Fragment>;
-          const citationIndex = Number(match[1]);
-          const citation = citationMap.get(citationIndex);
-          return (
-            <button
-              key={index}
-              type="button"
-              onClick={() => openCitation(citationIndex)}
-              title={citation ? `${citation.domain} — ${citation.title}` : `Source ${citationIndex}`}
-              className="citation-mark"
-            >
-              {citationIndex}
-            </button>
-          );
-        })}
-      </p>
-
-      {answer.citations && answer.citations.length > 0 && (
-        <div className="mt-5 pt-4 border-t border-line flex flex-wrap gap-2">
-          {answer.citations.map((citation) => (
-            <button key={citation.index} type="button" onClick={() => openCitation(citation.index)} className="citation-source" title={citation.title}>
-              <span className="citation-index">{citation.index}</span>
-              <span className="truncate max-w-[200px]">{citation.domain}</span>
-              <ArrowUpRight className="w-3 h-3" />
+      {citations.length > 0 && (
+        <div>
+          <h3 className="mb-3 text-[15px] font-medium">Sources used</h3>
+          {citations.map((citation) => (
+            <button key={citation.index} type="button" onClick={() => openCitation(citation.index)} className="answer-source" title={citation.title}>
+              <span className="text-sm text-indigo font-medium tabular-nums leading-6">{citation.index}</span>
+              <span className="min-w-0">
+                <span className="answer-source-title block truncate text-[15px] font-medium">{citation.title || citation.domain}</span>
+                <span className="block truncate text-sm text-g-mid">{citation.domain}</span>
+              </span>
             </button>
           ))}
         </div>

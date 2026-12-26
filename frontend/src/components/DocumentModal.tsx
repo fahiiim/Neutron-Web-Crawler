@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, ExternalLink, Loader2, X } from "lucide-react";
+import { ArrowUpRight, Check, Copy, X } from "lucide-react";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { apiUrl } from "../utils/api";
@@ -42,6 +42,28 @@ function renderSafeMarkdownHtml(markdown: string): string {
     FORBID_TAGS: ["style", "script", "iframe", "object", "embed", "form", "input"],
     ALLOWED_URI_REGEXP: /^https?:\/\//i,
   });
+}
+
+/** Load a page's stored text. New pages are saved just after the answer is shown, so a page
+ * that is not there yet gets a moment, and is then read from the site itself. */
+async function loadDocument(target: ReaderTarget, signal: AbortSignal): Promise<DocumentData> {
+  for (const wait of [0, 700, 1500]) {
+    if (wait) await new Promise((resolve) => window.setTimeout(resolve, wait));
+    signal.throwIfAborted();
+    const res = await fetch(apiUrl(`/doc/${encodeURIComponent(String(target.urlHash))}`), { signal });
+    if (res.ok) return res.json();
+    if (res.status !== 404) throw new Error("The page could not be loaded. Please try again.");
+  }
+
+  const res = await fetch(apiUrl("/contents"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ urls: [target.url], text: true, livecrawl: "fallback", maxCharacters: 20000 }),
+    signal,
+  });
+  const page = res.ok ? (await res.json())?.results?.[0] : null;
+  if (!page?.text) throw new Error("Neutron has no stored copy of this page.");
+  return { url: page.url || target.url, title: page.title, full_markdown: page.text };
 }
 
 export const DocumentModal: React.FC<DocumentModalProps> = ({
@@ -87,15 +109,7 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
     setError(null);
     setProgress(0);
 
-    fetch(apiUrl(`/doc/${encodeURIComponent(String(target.urlHash))}`), {
-      signal: controller.signal,
-    })
-      .then(async (res) => {
-        if (!res.ok) {
-          throw new Error(`Unable to load document (${res.status})`);
-        }
-        return res.json();
-      })
+    loadDocument(target, controller.signal)
       .then((data) => {
         setDoc(data);
         setLoading(false);
@@ -159,98 +173,50 @@ export const DocumentModal: React.FC<DocumentModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Reader view"
-      className="fixed inset-0 z-50 bg-[#18221d]/35 backdrop-blur-sm flex items-center justify-center p-2 sm:p-6"
+      className="overlay items-end sm:items-center justify-center sm:p-6"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="reader-window w-full max-w-4xl max-h-[92vh] border rounded-xl flex flex-col overflow-hidden shadow-2xl">
-        <div className="h-[2px] w-full bg-[#e8ebe4]">
-          <div
-            className="h-full bg-[#285845] transition-all duration-150"
-            style={{ width: `${progress}%` }}
-          />
-        </div>
-
-        <div className="px-5 sm:px-7 py-4 border-b border-line flex items-center justify-between gap-4">
+      <div className="w-full max-w-4xl max-h-[94vh] sm:max-h-[92vh] bg-white rounded-t-[20px] sm:rounded-[20px] flex flex-col overflow-hidden">
+        <div className="px-5 sm:px-7 py-4 flex items-center justify-between gap-4">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-ink truncate">
-              {doc?.title || target.title || resolvedUrl}
-            </h2>
-            <p className="text-xs text-muted truncate mt-1">
-              {hostLabel}
-            </p>
+            <h2 className="text-lg font-medium tracking-tight truncate">{doc?.title || target.title || resolvedUrl}</h2>
+            <p className="text-sm text-g-mid truncate">{hostLabel}</p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={handleCopyMarkdown}
-              disabled={!markdownContent}
-              className="button-secondary px-2.5 py-1.5 disabled:opacity-40"
-            >
-              {copied ? (
-                <>
-                  <Check className="w-3.5 h-3.5" />
-                  <span>Copied</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">Copy text</span>
-                </>
-              )}
+            <button type="button" onClick={handleCopyMarkdown} disabled={!markdownContent} aria-label="Copy text" className="button button-quiet max-sm:w-[42px] max-sm:p-0">
+              {copied ? <Check /> : <Copy />}
+              <span className="hidden sm:inline">{copied ? "Copied" : "Copy text"}</span>
             </button>
-
-            <a
-              href={safeHref}
-              target="_blank"
-              rel="noreferrer"
-              className="button-secondary px-2.5 py-1.5"
-            >
-              <span className="hidden sm:inline">Source</span>
-              <ExternalLink className="w-3.5 h-3.5" />
+            <a href={safeHref} target="_blank" rel="noreferrer" aria-label="Open original page" className="button button-quiet max-sm:w-[42px] max-sm:p-0">
+              <ArrowUpRight />
+              <span className="hidden sm:inline">Original</span>
             </a>
-
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close reader"
-              className="icon-button"
-            >
-              <X className="w-4 h-4" />
+            <button type="button" onClick={onClose} aria-label="Close reader" className="button button-quiet button-icon">
+              <X />
             </button>
           </div>
         </div>
+        <div className="h-[3px] w-full bg-offblue shrink-0">
+          <div className="h-full bg-indigo transition-all duration-150" style={{ width: `${progress}%` }} />
+        </div>
 
-        <div
-          ref={scrollRef}
-          onScroll={handleScroll}
-          className="flex-1 overflow-y-auto px-5 sm:px-10 py-7 sm:py-9"
-        >
+        <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto px-5 sm:px-10 py-8 sm:py-12">
           {loading ? (
-            <div className="flex items-center gap-2.5 text-sm text-muted py-12 justify-center">
-              <Loader2 className="w-4 h-4 animate-spin" />
-              <span>Loading document...</span>
+            <div className="flex items-center gap-3 text-g-mid py-16 justify-center">
+              <span className="spinner" /> Loading the page
             </div>
           ) : error ? (
-            <div className="py-10 text-center text-sm text-muted">
+            <div className="py-14 text-center text-g-mid">
               <p>{error}</p>
-              <a
-                href={safeHref}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 mt-3 text-accent underline underline-offset-4"
-              >
-                Open source page
-                <ExternalLink className="w-3.5 h-3.5" />
+              <a href={safeHref} target="_blank" rel="noreferrer" className="button button-primary mt-5">
+                Open the original page <ArrowUpRight />
               </a>
             </div>
           ) : (
-            <div
-              className="markdown-prose"
-              dangerouslySetInnerHTML={{ __html: safeHtml }}
-            />
+            <div className="markdown-prose" dangerouslySetInnerHTML={{ __html: safeHtml }} />
           )}
         </div>
       </div>
