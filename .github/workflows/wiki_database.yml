@@ -1,0 +1,71 @@
+name: Wikipedia Search Database
+
+# Checks the Turso database, and builds and uploads the wiki_ tables when asked to:
+# run it by hand with "build" ticked, or push to wiki-database with [build wiki] in the message.
+on:
+  push:
+    branches: [ wiki-database ]
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Build all of Wikipedia and upload it (takes a few hours)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wiki-database
+  cancel-in-progress: false
+
+env:
+  TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+  TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+
+jobs:
+  check:
+    name: Read-only check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install httpx numpy zstandard xxhash
+      - name: Size, speed and rows read
+        run: python scripts/build_turso_wiki.py check
+      - name: Disk space for a build
+        run: df -h / /mnt
+
+  build:
+    name: Build and upload
+    needs: check
+    if: ${{ inputs.build || contains(github.event.head_commit.message, '[build wiki]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      DATA: /mnt/wikipedia
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install httpx numpy zstandard xxhash pyarrow fsspec aiohttp
+      - run: sudo mkdir -p "$DATA" && sudo chown "$USER" "$DATA"
+      - name: Download the articles
+        run: python scripts/build_wiki_index.py download --data-dir "$DATA" --workers 8
+      - name: Score every article
+        run: python scripts/build_turso_wiki.py prepare --data-dir "$DATA" --workers 4
+      - name: Build the word lists
+        run: |
+          rm -r "$DATA/parts"
+          python scripts/build_turso_wiki.py index --data-dir "$DATA" --workers 4
+          rm "$DATA"/turso-work/words-*.bin
+      - name: Write the database file
+        run: python scripts/build_turso_wiki.py export --data-dir "$DATA" --out "$DATA/wiki.db"
+      - name: Upload to Turso
+        run: python scripts/build_turso_wiki.py upload --out "$DATA/wiki.db"
+      - name: Check the result
+        run: python scripts/build_turso_wiki.py check

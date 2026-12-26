@@ -1,5 +1,6 @@
 """Query-focused excerpt extraction and extractive grounded answer synthesis."""
 
+import asyncio
 import re
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
@@ -19,6 +20,7 @@ try:
         rank_passages,
         share_of_question_covered,
     )
+    from .reranker import rerank
 except ImportError:
     from db_turso import (
         _term_matches_text,
@@ -34,6 +36,7 @@ except ImportError:
         rank_passages,
         share_of_question_covered,
     )
+    from reranker import rerank
 
 _EXCERPT_CHARS = 480
 _PASSAGES_PER_RESULT = 3
@@ -622,14 +625,12 @@ async def attach_synthesis_and_excerpts(
             }
         )
 
-    passages = rank_passages(
-        query,
-        [
-            # Results arrive in the order their source ranked them, which is a weak signal
-            {"title": item["title"], "text": _document_text(item), "prior": 1.0 / (rank + 1)}
-            for rank, item in enumerate(synthesis_inputs)
-        ],
-    )
+    pages = [
+        # Results arrive in the order their source ranked them, which is a weak signal
+        {"title": item["title"], "text": _document_text(item), "prior": 1.0 / (rank + 1)}
+        for rank, item in enumerate(synthesis_inputs)
+    ]
+    passages = await asyncio.to_thread(rerank, query, pages, rank_passages(query, pages))
     relevant = group_by_document(passages, per_document=_PASSAGES_PER_RESULT)
     order = list(relevant) + [index for index in range(len(docs)) if index not in relevant]
 

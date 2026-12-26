@@ -117,13 +117,15 @@ For non-streaming API clients (`GET /search` and `GET /api/research`), `Gateway`
 - Vertical domain filtering (`filter_hits_by_mode`) narrows results when `mode` is `encyclopedia`, `papers`, `code`, or `discussions`.
 
 ### 4.3 Grounded Answer Synthesis ([synthesis.py](../spaces/crawler/synthesis.py))
-**Passage ranking ([passages.py](../spaces/crawler/passages.py))** decides what the user sees. `rank_passages` splits the full text of every candidate page into excerpts of up to 480 characters and scores them together, in plain Python and without a model:
+**Passage ranking ([passages.py](../spaces/crawler/passages.py))** decides what the user sees. `rank_passages` splits the full text of every candidate page into excerpts of up to 480 characters and scores them together in plain Python:
 
 - BM25 over the question's words, matching word forms, accents, British and American spellings, and a few equivalent words (`born` / `birth`).
 - How much of the question the excerpt and its page title cover together. This is the strongest signal.
 - Section headings and table headers count as context, so a table row such as `1993 | Leon Mestel` still matches a question about the medal.
 - A bonus when the excerpt holds the kind of value asked for (a person, a date, a year, a number), larger when it stands next to the word asked about.
 - A bonus for the opening of the main article on short questions, which usually ask for basic facts, and a penalty for reference lists.
+
+**Passage model ([reranker.py](../spaces/crawler/reranker.py), optional)**: with `RERANK_MODEL` set on `neutron-search`, a small cross-encoder (MiniLM-L6, quantized, CPU) reads the leading 24 excerpts and reorders them, keeping a tenth of the word score. It takes about 0.15 s. If it is missing or fails, the word order stands.
 
 `attach_synthesis_and_excerpts` loads stored text for up to 10 results, ranks passages across all of them, orders results by their best passage, and returns that passage as the snippet and the best three as `highlights`. Confidence comes from how much of the question the best passage covers, set from how often such answers were right on 200 benchmark questions (`High` from 80% coverage). Below 40% coverage no answer is written, because none of those was right.
 
@@ -139,6 +141,7 @@ The answer is written in one of two ways:
    - Slow sources are dropped after `DISCOVERY_DEADLINE_SECONDS` (`2.5s`) once another source has found something, or after `DISCOVERY_MAX_SECONDS` (`6s`) if none has. A source that keeps returning nothing is paused for `BLOCKED_SOURCE_PAUSE_SECONDS` (`600s`).
    - Factual questions use only general sources, and finish `DISCOVERY_GRACE_SECONDS` (`0.25s`) after an article in hand covers the question.
    - **Wikipedia ([wiki_search.py](../spaces/crawler/wiki_search.py))** is searched with two phrasings at once: the names in the question, and any of its words. Article text arrives with the results, so those pages are never downloaded. This relies on `prop=cirrusdoc`, which Wikimedia marks as internal; if it stops returning text, the crawler downloads the pages instead. Requests stay under Wikimedia's limit of 200 a minute.
+   - **Local Wikipedia ([local_wiki.py](../spaces/crawler/local_wiki.py), optional)**: with `LOCAL_WIKI_INDEX` set on `neutron-crawler`, a Tantivy index of 6.6 million articles is searched in-process instead. It reads the 14 best articles and returns the 8 whose passages fit the question best. Wikipedia itself is still asked about the present, and when the top articles cover less than 60% of the question.
 2. **Domain Diversity Scheduling**: Canonicalizes URLs (`canonicalize_url`), drops binary/asset extensions (`IGNORED_EXTENSIONS`), returns articles already in hand first, and selects up to `max_urls` further pages with a first pass capping 1 URL per domain (backfilling multi-article hubs such as `en.wikipedia.org`, `arxiv.org`, `github.com`, and `stackoverflow.com` only if slots remain).
 3. **Polite Chrome-Impersonated Fetch (`fetch_and_index_document`)**:
    - Checks `robots_manager.is_allowed(url)` (`NeutronSearchEngine/3.0`).

@@ -57,6 +57,14 @@ class CrawlerSettings(BaseSettings):
     LIVE_RENDER_TIMEOUT_SECONDS: float = 4.5
     WAF_COOLDOWN_SECONDS: int = 86400
 
+    # Folder built by scripts/build_wiki_index.py. Empty searches Wikipedia over the network.
+    LOCAL_WIKI_INDEX: str = ""
+    # Separate Turso database holding Wikipedia. Empty looks for it in TURSO_DATABASE_URL.
+    WIKI_DATABASE_URL: str = ""
+    WIKI_AUTH_TOKEN: str = ""
+    # Folder with the model that judges passages. Empty ranks by words alone.
+    RERANK_MODEL: str = ""
+
     # Live search time limits. Slow sources are dropped at the deadline once another source
     # has found something; until then the search keeps waiting, up to the maximum.
     DISCOVERY_DEADLINE_SECONDS: float = 2.5

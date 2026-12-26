@@ -1,12 +1,15 @@
 """Tests for passage ranking, Wikipedia search, source time limits and site pauses."""
 
 import asyncio
+import importlib.util
+import json
+import tempfile
 import time
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from spaces.crawler import app as crawler_app
-from spaces.crawler import discovery, wiki_search
+from spaces.crawler import discovery, local_wiki, passages, reranker, wiki_search
 from spaces.crawler.parser import is_waf_challenge_page, parse_page_content
 from spaces.crawler.passages import (
     fold,
@@ -260,6 +263,121 @@ class TestWikipediaSearch(unittest.IsolatedAsyncioTestCase):
         )
         await wiki_search.search_articles(client, "Eddington Medal", user_agent="t")
         client.get.assert_not_awaited()
+
+
+class TestLocalWikipedia(unittest.IsolatedAsyncioTestCase):
+    """A local index answers first, and the network fills in what it cannot."""
+
+    ARTICLE = {
+        "title": "Eddington Medal",
+        "text": "The Eddington Medal was won by Leon Mestel in 1993.",
+        "prior": 1.0,
+    }
+
+    def setUp(self):
+        TestWikipediaSearch.setUp(self)
+        self.client = MagicMock()
+        self.client.get = AsyncMock(
+            return_value=_response({"query": {"pages": [_article("Live Article", "Live text.")]}})
+        )
+
+    async def _search(self, question):
+        with (
+            patch.object(wiki_search, "is_available", return_value=True),
+            patch.object(
+                wiki_search, "search_local_articles", AsyncMock(return_value=[dict(self.ARTICLE)])
+            ),
+        ):
+            return await wiki_search.search_articles(self.client, question, user_agent="t")
+
+    async def test_a_covered_question_never_leaves_the_computer(self):
+        articles = await self._search("Who won the Eddington Medal in 1993?")
+        self.client.get.assert_not_awaited()
+        self.assertEqual([a["title"] for a in articles], ["Eddington Medal"])
+        self.assertIsNotNone(wiki_search.get_prefetched_page(articles[0]["url"]))
+
+    async def test_questions_about_now_or_not_covered_also_ask_wikipedia(self):
+        for question in (
+            "Who won the latest Eddington Medal?",
+            "who is the holder of the Eddington Medal",
+            "Which river flows through the Peruvian town of Iquitos?",
+        ):
+            self.client.get.reset_mock()
+            titles = [a["title"] for a in await self._search(question)]
+            self.client.get.assert_awaited()
+            self.assertEqual(titles, ["Live Article", "Eddington Medal"], question)
+
+    async def test_a_missing_index_changes_nothing(self):
+        with patch.object(local_wiki.settings, "LOCAL_WIKI_INDEX", "/nonexistent/index"):
+            self.assertFalse(local_wiki.is_available())
+        with patch.object(local_wiki.settings, "LOCAL_WIKI_INDEX", ""):
+            self.assertFalse(local_wiki.is_available())
+
+    @unittest.skipUnless(importlib.util.find_spec("tantivy"), "tantivy is optional")
+    async def test_builds_and_searches_a_real_index(self):
+        import tantivy
+
+        from scripts.build_wiki_index import clean_article
+
+        facts = json.dumps([{"title": "x", "data": {"First awarded": "1953"}}])
+        body = clean_article(
+            "Eddington Medal",
+            "# Eddington Medal\nAn astronomy prize.\n\n## Recipients\n| Year   | Name        |\n"
+            "|--------|-------------|\n| 1993   | Leon Mestel |",
+            facts,
+        )
+        self.assertIn("## Key facts\nFirst awarded: 1953", body)
+        self.assertIn("| 1993 | Leon Mestel |", body)
+        self.assertNotIn("---", body)
+        with tempfile.TemporaryDirectory() as folder:
+            writer = (index := tantivy.Index(local_wiki.create_schema(), path=folder)).writer(
+                20_000_000, 1
+            )
+            for title, text in (("Eddington Medal", body), ("Medal", FILLER)):
+                writer.add_document(tantivy.Document(title=title, body=text, prominence=5))
+            writer.commit()
+            writer.wait_merging_threads()
+            del index
+            with patch.object(local_wiki.settings, "LOCAL_WIKI_INDEX", folder):
+                found = await local_wiki.search_local_articles(
+                    "Who won the Eddington Medal in 1993?", ["Eddington Medal"]
+                )
+            local_wiki._opened.pop(folder)
+        self.assertEqual(found[0]["title"], "Eddington Medal")
+        self.assertIn("Leon Mestel", found[0]["text"])
+
+
+class TestReranker(unittest.TestCase):
+    DOCS = [{"title": "Medal", "text": ""}]
+
+    def _passages(self, count):
+        return [passages.Passage(float(count - i), 0, f"passage {i}", 1.0) for i in range(count)]
+
+    def test_without_a_model_the_order_is_kept(self):
+        found = self._passages(3)
+        for folder in ("", "/nonexistent/model"):
+            with patch.object(reranker.settings, "RERANK_MODEL", folder):
+                self.assertEqual(reranker.rerank("q", self.DOCS, found), found)
+
+    def test_the_model_reorders_only_the_leading_passages(self):
+        found = self._passages(reranker._PASSAGES_READ + 2)
+        with (
+            patch.object(reranker, "_load", return_value=object()),
+            patch.object(reranker, "_score", side_effect=lambda _m, _q, texts: [
+                50.0 if "passage 5" in text else 0.0 for text in texts
+            ]),
+        ):
+            order = [item.text for item in reranker.rerank("q", self.DOCS, found)]
+        self.assertEqual(order[:2], ["passage 5", "passage 0"])
+        self.assertEqual(order[-2:], [item.text for item in found[-2:]])
+
+    def test_a_failing_model_does_not_break_the_search(self):
+        found = self._passages(3)
+        with (
+            patch.object(reranker, "_load", return_value=object()),
+            patch.object(reranker, "_score", side_effect=RuntimeError("bad input")),
+        ):
+            self.assertEqual(reranker.rerank("q", self.DOCS, found), found)
 
 
 class TestDiscoveryTimeLimits(unittest.IsolatedAsyncioTestCase):

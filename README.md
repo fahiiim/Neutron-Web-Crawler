@@ -30,7 +30,7 @@ For full component, sequence, ranking, database schema, security, and cold-start
 - **3-Microservice ConnectRPC/gRPC Split**: Public edge gateway (`services/gateway`) talks over HTTPS ConnectRPC/Protobuf (`proto/neutron/v1/neutron.proto` → `neutron_rpc/`) to `services/search` and `services/crawler` using shared constant-time Bearer auth (`InternalAuthInterceptor` over unary and streaming RPCs).
 - **Stemmed Quorum FTS5 + Concept Re-Ranking**: Strips conversational filler (`purpose`, `main`, `overview`, etc.), expands regular morphological inflections (`joining` → `join` / `joins` / `joined`) with FTS5-safe explicit `AND` grouping, boosts authoritative references, and down-ranks generic template README boilerplate.
 - **Cited Grounded Synthesis (Gemini Optional + Automatic Fallback)**: Uses `gemini-2.5-flash` over REST (`GEMINI_API_KEY` on `neutron-search`, `4.5s` timeout) when configured, falling back automatically to extractive cited synthesis (`[1]..[N]`) with clickable Reader citations (`/?doc=<url_hash>`).
-- **Question-Aware Passage Ranking**: Scores excerpts from the full text of every page together, so results and answers show the sentence that holds the fact instead of the top of the page. Plain Python, no model.
+- **Question-Aware Passage Ranking**: Scores excerpts from the full text of every page together, so results and answers show the sentence that holds the fact instead of the top of the page. Plain Python by default; an optional 24 MB model that runs on the CPU then judges the leading excerpts.
 - **Single-RPC Live Streaming (`StreamCrawl`)**: Streams real-time discovery metrics (`duckduckgo`, `wikipedia`, `hackernews`, `arxiv`, `github`, `reddit`) and parallel `curl_cffi` Chrome 124 fetches within a `< 5s` JIT deadline into SSE events (`cached_results`, `discovery_result`, `crawl_start`, `crawl_success`, `live_result`, `answer`, `done`).
 - **Speed, Tracing & Zero-Tracking Privacy**: Bounded `_TTLCache` (`300s` searches, `30s` stats) with `?refresh=true` bypass, `X-Request-Id` end-to-end tracing + phase `timings`, `sessionStorage` UI cache + live `/trending` chips, `DOMPurify`-sanitized Markdown reader, zero cookies, and zero IP persistence ([PRIVACY.md](PRIVACY.md)).
 
@@ -38,16 +38,19 @@ For full component, sequence, ranking, database schema, security, and cold-start
 
 ## Answer Quality & Speed
 
-Measured on 24 December 2026 with 200 questions from OpenAI's public [SimpleQA](https://github.com/openai/simple-evals) set. All three services ran on one desktop computer, with Wikipedia as the main live source and no language model:
+Measured in December 2026 with 200 questions from OpenAI's public [SimpleQA](https://github.com/openai/simple-evals) set. All three services ran on one desktop computer (Intel i5-12400), with Wikipedia as the main source:
 
-| Measure | Result |
-|---|---|
-| Right answer in the top 5 results' excerpts | 61.5% |
-| Right answer in the written summary | 47.0% |
-| Right answer somewhere on a returned page | 77.0% |
-| Time per search | 1.85 s median, 2.61 s at the 90th percentile |
+| Measure | Wikipedia over the network | Local Wikipedia index and passage model |
+|---|---|---|
+| Right answer in the top 5 results' excerpts | 61.5% | 67.5% |
+| Right answer in the written summary | 47.0% | 53.0% |
+| Right answer somewhere on a returned page | 77.0% | 75.0% |
+| Time per search, median | 1.85 s | 0.48 s |
+| Time per search, 90th percentile | 2.61 s | 0.89 s |
 
-The check is plain text matching, so these figures are not directly comparable with published scores where a language model reads the results and answers. Nearly all of the time is spent waiting for Wikipedia. To repeat the test against a running gateway:
+The first column is the default setup. The second needs the [local index](#6-search-a-local-copy-of-wikipedia-optional). Some of these questions were also used while tuning; on 400 others that were not, the local setup scored 70.0% in the top 5 and 59.0% in the summary.
+
+The check is plain text matching, so these figures are not directly comparable with published scores where a language model reads the results and answers. To repeat the test against a running gateway:
 
 ```bash
 python scripts/benchmark_answers.py --url http://localhost:8080 --questions 200 --per-minute 70
@@ -73,6 +76,7 @@ python scripts/benchmark_answers.py --url http://localhost:8080 --questions 200 
 │   ├── gen_proto.py            # Regenerate ConnectRPC/Protobuf Python stubs
 │   ├── init_turso.py           # Initialize Turso FTS5 tables and triggers
 │   ├── refresh_stale.py        # Re-crawl oldest Turso rows using current parser
+│   ├── build_wiki_index.py     # Build the optional local Wikipedia index and fetch the passage model
 │   ├── benchmark_answers.py    # Measure right answers and speed on public questions
 │   └── security_guardrail.py   # Automated pre-commit & CI security and integrity scanner
 ├── tests/
@@ -213,6 +217,22 @@ cd frontend && npm install && VITE_API_BASE_URL=http://127.0.0.1:8080 npm run de
 python scripts/refresh_stale.py --older-than-days 14 --limit 25 --dry-run
 python scripts/refresh_stale.py --older-than-days 14 --limit 25
 ```
+
+### 6. Search a Local Copy of Wikipedia (Optional)
+This makes searches about three times faster. It needs about 45 GB of free disk space while building and 30 GB afterwards, so it does not fit on free hosting. On the test computer the download took about 50 minutes and the build 21.
+
+```bash
+pip install -r requirements-wiki-index.txt
+python scripts/build_wiki_index.py download   # 13 GB, can be stopped and resumed
+python scripts/build_wiki_index.py build
+python scripts/build_wiki_index.py model
+
+# Set these for the search and crawler services
+export LOCAL_WIKI_INDEX=~/.local/share/neutron/wikipedia/index
+export RERANK_MODEL=~/.local/share/neutron/models/ms-marco-MiniLM-L-6-v2
+```
+
+The articles are a snapshot from August 2025 ([FineWiki](https://huggingface.co/datasets/HuggingFaceFW/finewiki), CC BY-SA 4.0 and GFDL). Questions about the present, and questions the copy does not cover, still go to Wikipedia. After the build, the `parts` folder can be deleted.
 
 ---
 

@@ -21,11 +21,17 @@ import httpx
 try:
     from .db_turso import STOP_WORDS
     from .dedup import canonicalize_url
+    from .local_wiki import best_by_passage, is_available, search_local_articles
     from .logging_utils import get_logger
+    from .passages import share_of_question_covered
+    from .turso_wiki import turso_wiki
 except ImportError:
     from db_turso import STOP_WORDS
     from dedup import canonicalize_url
+    from local_wiki import best_by_passage, is_available, search_local_articles
     from logging_utils import get_logger
+    from passages import share_of_question_covered
+    from turso_wiki import turso_wiki
 
 logger = get_logger("neutron.wikipedia")
 
@@ -55,6 +61,18 @@ _QUESTION_FILLER = frozenset(
     """name full exact many much year day month date first last type kind called known title
     number according specific given following time""".split()
 )
+
+# The local copy is a snapshot, so questions about the present also go to Wikipedia itself
+_ABOUT_NOW_RE = re.compile(
+    r"\b(?:latest|current|currently|now|today|newest|recent|recently|this (?:week|month|year))\b|"
+    r"^who(?:'s| is) (?:the )?|\b202[5-9]\b",
+    flags=re.IGNORECASE,
+)
+_LOCAL_COVERAGE = 0.6
+
+_ARTICLES_READ = 14
+_MAX_MISSING_TEXTS = 8  # full articles are large, so only the best ranked are fetched
+_MISSING_TEXT_SECONDS = 2.0
 
 _pages: "OrderedDict[str, Tuple[float, Dict[str, Any]]]" = OrderedDict()
 _request_times: Deque[float] = deque()
@@ -188,6 +206,19 @@ async def _search_with_retry(
 async def _search_once(
     client: httpx.AsyncClient, phrasing: str, *, user_agent: str, timeout: float
 ) -> List[Dict[str, Any]]:
+    selection = {
+        "generator": "search",
+        "gsrsearch": phrasing,
+        "gsrlimit": str(_RESULTS_PER_PHRASING),
+        "gsrnamespace": "0",
+    }
+    return await _request_articles(client, selection, user_agent=user_agent, timeout=timeout)
+
+
+async def _request_articles(
+    client: httpx.AsyncClient, selection: Dict[str, str], *, user_agent: str, timeout: float
+) -> List[Dict[str, Any]]:
+    """Ask Wikipedia for the text of articles chosen by a search or by their titles."""
     global _paused_until
     slots = _slots.setdefault(
         asyncio.get_running_loop(), asyncio.Semaphore(_MAX_CONCURRENT_REQUESTS)
@@ -208,10 +239,7 @@ async def _search_once(
                 "action": "query",
                 "format": "json",
                 "formatversion": "2",
-                "generator": "search",
-                "gsrsearch": phrasing,
-                "gsrlimit": str(_RESULTS_PER_PHRASING),
-                "gsrnamespace": "0",
+                **selection,
                 "prop": "cirrusdoc",
                 "cdincludes": "title|text|auxiliary_text",
             },
@@ -252,6 +280,32 @@ def _merge(result_lists: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
     return [{**articles[title], "prior": round(scores[title] / best, 4)} for title in ordered]
 
 
+async def _search_turso(
+    client: httpx.AsyncClient, question: str, *, user_agent: str, limit: int
+) -> List[Dict[str, Any]]:
+    """Find articles in the Wikipedia database, and fetch any text it does not hold."""
+    try:
+        articles = await turso_wiki.search(question, limit=_ARTICLES_READ)
+    except Exception as exc:
+        logger.warning("turso_wiki_search_failed", error=str(exc) or type(exc).__name__)
+        return []
+    missing = [item["title"] for item in articles if not item["text"]][:_MAX_MISSING_TEXTS]
+    if missing:
+        selection = {"titles": "|".join(missing), "redirects": "1"}
+        try:
+            fetched = await _request_articles(
+                client, selection, user_agent=user_agent, timeout=_MISSING_TEXT_SECONDS
+            )
+        except Exception as exc:
+            logger.info("wikipedia_text_not_fetched", error=str(exc) or type(exc).__name__)
+            fetched = []
+        texts = {item["title"]: item["text"] for item in fetched}
+        for item in articles:
+            item["text"] = item["text"] or texts.get(item["title"], "")
+    articles = [item for item in articles if item["text"]]
+    return await asyncio.to_thread(best_by_passage, question, articles, limit)
+
+
 async def search_articles(
     client: httpx.AsyncClient,
     question: str,
@@ -260,7 +314,27 @@ async def search_articles(
     limit: int = 8,
     timeout: float = 5.5,
 ) -> List[Dict[str, Any]]:
-    """Search Wikipedia and return articles as ``url``, ``title``, ``text`` and ``prior``."""
+    """Search Wikipedia and return articles as ``url``, ``title``, ``text`` and ``prior``.
+
+    A local index or the Turso copy answers first when there is one. Wikipedia's own search
+    is asked only when there is neither, or the copy is out of date for the question or does
+    not cover it.
+    """
+    local: List[Dict[str, Any]] = []
+    if is_available():
+        quoted, names = _split_names(question)
+        local = await search_local_articles(question, quoted + names, limit=limit)
+    elif turso_wiki.is_configured():
+        local = await _search_turso(client, question, user_agent=user_agent, limit=limit)
+    if local:
+        covered = any(
+            share_of_question_covered(question, f"{item['title']} {item['text']}")
+            >= _LOCAL_COVERAGE
+            for item in local[:3]
+        )
+        if covered and not _ABOUT_NOW_RE.search(question.strip()):
+            return _keep(local)
+
     outcomes = await asyncio.gather(
         *(
             _search_with_retry(client, phrasing, user_agent=user_agent, timeout=timeout)
@@ -275,7 +349,14 @@ async def search_articles(
         else:
             results.append(outcome)
 
-    articles = _merge(results)[:limit]
+    # Live text wins over the local copy of the same article
+    merged = _merge(results)
+    found = {article["title"] for article in merged}
+    return _keep((merged + [item for item in local if item["title"] not in found])[:limit])
+
+
+def _keep(articles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Add links, and hold the text so the crawler does not download the pages."""
     for article in articles:
         article["url"] = _article_url(article["title"])
         if article["text"]:

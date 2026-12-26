@@ -21,7 +21,9 @@ try:
     from .dedup import canonicalize_url, extract_domain_host
     from .logging_utils import get_logger
     from .parser import IGNORED_EXTENSIONS
+    from .local_wiki import is_available as has_local_wiki
     from .passages import share_of_question_covered
+    from .turso_wiki import turso_wiki
     from .wiki_search import get_prefetched_page, search_articles
 except ImportError:
     from config import settings
@@ -29,7 +31,9 @@ except ImportError:
     from dedup import canonicalize_url, extract_domain_host
     from logging_utils import get_logger
     from parser import IGNORED_EXTENSIONS
+    from local_wiki import is_available as has_local_wiki
     from passages import share_of_question_covered
+    from turso_wiki import turso_wiki
     from wiki_search import get_prefetched_page, search_articles
 
 logger = get_logger("neutron.discovery")
@@ -109,6 +113,7 @@ async def close_discovery_client() -> None:
     client = _clients.pop(asyncio.get_running_loop(), None)
     if client is not None:
         await client.aclose()
+    await turso_wiki.close()
 
 
 def _is_paused(source: str) -> bool:
@@ -532,9 +537,10 @@ async def discover_seed_urls_detailed(
                 )
                 if source == "wikipedia" and _is_answered_by(query, outcome["urls"]):
                     answered = True
-                    deadline = min(
-                        deadline, time.perf_counter() + settings.DISCOVERY_GRACE_SECONDS
-                    )
+                    # Our own copy answers long before other sources could add anything
+                    has_copy = has_local_wiki() or turso_wiki.is_ready()
+                    grace = 0.0 if has_copy else settings.DISCOVERY_GRACE_SECONDS
+                    deadline = min(deadline, time.perf_counter() + grace)
 
         elapsed_ms = round((time.perf_counter() - started) * 1000)
         for source in running.values():
